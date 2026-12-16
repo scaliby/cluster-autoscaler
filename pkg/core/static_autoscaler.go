@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -99,6 +100,7 @@ type StaticAutoscaler struct {
 	*ca_context.AutoscalingContext
 	// ClusterState for maintaining the state of cluster nodes.
 	clusterStateRegistry       *clusterstate.ClusterStateRegistry
+	clusterObserver            *observer.ClusterObserver
 	lastScaleUpTime            time.Time
 	lastScaleDownDeleteTime    time.Time
 	lastScaleDownFailTime      time.Time
@@ -180,9 +182,15 @@ func NewStaticAutoscaler(
 		OkTotalUnreadyCount:       opts.OkTotalUnreadyCount,
 		MaxNodeStartupTime:        opts.NodeGroupDefaults.MaxNodeStartupTime,
 	}
+	clusterObserver := observer.New(
+		cloudProvider,
+		observer.WithTimeoutConfig(processors.NodeGroupConfigProcessor),
+		observer.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker),
+		observer.WithDefaultMaxNodeStartupTime(opts.NodeGroupDefaults.MaxNodeStartupTime),
+	)
 	// Register the scale up failures registry before CSR so that it is updated before the node group is sent to the backoff.
 	processors.ScaleStateNotifier.Register(scaleUpFailuresRegistry)
-	clusterStateRegistry := clusterstate.NewNotifiedClusterStateRegistry(cloudProvider, autoscalingKubeClients.LogRecorder, backoff, processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry), clusterstate.WithConfig(clusterStateConfig), clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker), clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterStateRegistry := clusterstate.NewNotifiedClusterStateRegistry(cloudProvider, autoscalingKubeClients.LogRecorder, backoff, processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry), clusterstate.WithConfig(clusterStateConfig), clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker), clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier), clusterstate.WithClusterObserver(clusterObserver))
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	autoscalingCtx := ca_context.NewAutoscalingContext(
@@ -242,6 +250,7 @@ func NewStaticAutoscaler(
 		loopStartNotifier:          loopstart.NewObserversList(loopStartObservers),
 		processorCallbacks:         processorCallbacks,
 		clusterStateRegistry:       clusterStateRegistry,
+		clusterObserver:            clusterObserver,
 		taintConfig:                taintConfig,
 		capacityBufferPodsRegistry: capacityBufferPodsRegistry,
 	}
@@ -257,9 +266,24 @@ func (a *StaticAutoscaler) LastScaleDownDeleteTime() time.Time {
 	return a.lastScaleDownDeleteTime
 }
 
+func (a *StaticAutoscaler) getObserver() *observer.ClusterObserver {
+	if a.clusterObserver != nil {
+		return a.clusterObserver
+	}
+	if a.clusterStateRegistry != nil {
+		return a.clusterStateRegistry.Observer()
+	}
+	return nil
+}
+
 // Start starts components running in background.
 func (a *StaticAutoscaler) Start() error {
-	a.clusterStateRegistry.Start()
+	if obs := a.getObserver(); obs != nil {
+		obs.Start()
+	}
+	if a.clusterStateRegistry != nil {
+		a.clusterStateRegistry.Start()
+	}
 	return nil
 }
 
@@ -509,7 +533,10 @@ func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime tim
 
 	// Check if there are any nodes that failed to register in Kubernetes
 	// master.
-	unregisteredNodes := a.clusterStateRegistry.GetUnregisteredNodes()
+	var unregisteredNodes []clusterstate.UnregisteredNode
+	if obs := a.getObserver(); obs != nil {
+		unregisteredNodes = obs.Latest().UnregisteredNodesList()
+	}
 	if len(unregisteredNodes) > 0 {
 		logger.V(1).Info("unregistered nodes present", "unregisteredNodesCount", len(unregisteredNodes))
 		removedAny, err := a.removeOldUnregisteredNodes(ctx, unregisteredNodes,
@@ -1217,7 +1244,11 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 		} else {
 			err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
 		}
-		csr.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		if csr != nil && csr.Observer() != nil {
+			csr.Observer().InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		} else if obs := a.getObserver(); obs != nil {
+			obs.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		}
 		// Removing the nodes decreased the node group target size, which could make an active scale-up request look
 		// fulfilled before it times out, so the removal has to be registered as a failed scale-up.
 		csr.RegisterRemovedUnregisteredNodes(ctx, nodeGroup, len(nodesToDelete), currentTime)
@@ -1284,7 +1315,11 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 	// TODO[lukaszos] Consider adding logic to not retry delete every loop iteration
 	logger := klog.FromContext(ctx)
 	nodeGroups := a.nodeGroupsById(ctx)
-	nodesToDeleteByNodeGroupId := a.clusterStateRegistry.GetCreatedNodesWithErrors()
+	obs := a.getObserver()
+	var nodesToDeleteByNodeGroupId map[string][]*apiv1.Node
+	if obs != nil {
+		nodesToDeleteByNodeGroupId = obs.Latest().CreatedNodesWithErrors()
+	}
 
 	deletedAny := false
 
@@ -1311,7 +1346,9 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionFailed)
 		} else if len(nodesToDelete) > 0 {
 			deletedAny = true
-			a.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+			if obs != nil {
+				obs.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+			}
 			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionSucceeded)
 		}
 	}
@@ -1416,7 +1453,12 @@ func (a *StaticAutoscaler) ExitCleanUp() {
 		klog.ErrorS(err, "Failed to clean up the cloud provider")
 	}
 
-	a.clusterStateRegistry.Stop()
+	if obs := a.getObserver(); obs != nil {
+		obs.Stop()
+	}
+	if a.clusterStateRegistry != nil {
+		a.clusterStateRegistry.Stop()
+	}
 }
 
 func (a *StaticAutoscaler) obtainNodeLists(ctx context.Context, draSnapshot *drasnapshot.Snapshot, csiSnapshot *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node, caerrors.AutoscalerError) {

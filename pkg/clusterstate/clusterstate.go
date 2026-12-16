@@ -161,6 +161,7 @@ type options struct {
 	asyncNodeGroupStateChecker asyncnodegroups.AsyncNodeGroupStateChecker
 	scaleUpFailures            *scaleupfailures.Registry
 	scaleStateNotifier         *nodegroupchange.NodeGroupChangeObserversList
+	clusterObserver            *observer.ClusterObserver
 }
 
 // Option is a function that configures the options struct.
@@ -194,6 +195,15 @@ func WithScaleUpFailuresRegistry(r *scaleupfailures.Registry) Option {
 	}
 }
 
+// WithClusterObserver injects a shared ClusterObserver into the ClusterStateRegistry.
+// When non-nil, ClusterStateRegistry uses it directly instead of constructing a new one
+// (the caller must configure it consistently). Passing nil falls back to constructing a default observer.
+func WithClusterObserver(obs *observer.ClusterObserver) Option {
+	return func(o *options) {
+		o.clusterObserver = obs
+	}
+}
+
 // NewClusterStateRegistry creates new ClusterStateRegistry.
 func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecorder *utils.LogEventRecorder, backoff backoff.Backoff, nodeGroupConfigProcessor nodegroupconfig.NodeGroupConfigProcessor, templateNodeInfoRegistry TemplateNodeInfoRegistry, opts ...Option) *ClusterStateRegistry {
 	registryOpts := options{
@@ -205,15 +215,20 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 
 	// Apply the provided options.
 	for _, opt := range opts {
-		opt(&registryOpts)
+		if opt != nil {
+			opt(&registryOpts)
+		}
 	}
 
-	clusterObserver := observer.New(
-		cloudProvider,
-		observer.WithTimeoutConfig(nodeGroupConfigProcessor),
-		observer.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker),
-		observer.WithDefaultMaxNodeStartupTime(registryOpts.config.MaxNodeStartupTime),
-	)
+	clusterObserver := registryOpts.clusterObserver
+	if clusterObserver == nil {
+		clusterObserver = observer.New(
+			cloudProvider,
+			observer.WithTimeoutConfig(nodeGroupConfigProcessor),
+			observer.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker),
+			observer.WithDefaultMaxNodeStartupTime(registryOpts.config.MaxNodeStartupTime),
+		)
+	}
 
 	return &ClusterStateRegistry{
 		observer:                   clusterObserver,
@@ -255,6 +270,11 @@ func (csr *ClusterStateRegistry) Stop() {
 	if csr.observer != nil {
 		csr.observer.Stop()
 	}
+}
+
+// Observer returns the ClusterObserver used by this ClusterStateRegistry.
+func (csr *ClusterStateRegistry) Observer() *observer.ClusterObserver {
+	return csr.observer
 }
 
 func (csr *ClusterStateRegistry) latestObservation() *observer.Observation {

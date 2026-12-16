@@ -3063,3 +3063,50 @@ func TestScalingUpNodeGroupIDsLockedSkipsAsyncUpcoming(t *testing.T) {
 	csr.Unlock()
 	assert.Equal(t, []string{"running-ng"}, ids)
 }
+
+func TestWithClusterObserver(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1Node, true, now.Add(-time.Minute))
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 1, 10, 1)
+	provider.AddNode("ng1", ng1Node)
+
+	configProcessor := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{
+		MaxNodeProvisionTime: 15 * time.Minute,
+		MaxNodeStartupTime:   MaxNodeStartupTime,
+	})
+	sharedObs := observer.New(provider, observer.WithTimeoutConfig(configProcessor))
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+
+	csr := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		configProcessor,
+		&emptyTemplateNodeInfoRegistry{},
+		nil,
+		WithClusterObserver(sharedObs),
+	)
+	assert.Same(t, sharedObs, csr.Observer())
+
+	require.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now))
+	require.NotNil(t, sharedObs.Latest())
+	assert.Equal(t, []string{"ng1-1"}, sharedObs.Latest().PerNodeGroupReadiness["ng1"].Ready)
+
+	// Overriding WithClusterObserver back to nil constructs a fresh default observer.
+	csrDefault := NewClusterStateRegistry(
+		provider,
+		fakeLogRecorder,
+		newBackoff(),
+		configProcessor,
+		&emptyTemplateNodeInfoRegistry{},
+		WithClusterObserver(sharedObs),
+		WithClusterObserver(nil),
+	)
+	require.NotNil(t, csrDefault.Observer())
+	assert.NotSame(t, sharedObs, csrDefault.Observer())
+}

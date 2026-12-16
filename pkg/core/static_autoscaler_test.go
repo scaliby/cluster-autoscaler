@@ -52,6 +52,7 @@ import (
 	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	clusterstate_utils "sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -4627,4 +4628,152 @@ func TestScaleDownUpdatesUnremovableNodesCount(t *testing.T) {
 			assert.Equal(t, wantCalls, planner.unremovableNodesCalls)
 		})
 	}
+}
+
+type customInstancesNodeGroup struct {
+	*testprovider.TestNodeGroup
+	mu         sync.Mutex
+	instances  []cloudprovider.Instance
+	nodesCalls int
+}
+
+func (ng *customInstancesNodeGroup) Nodes(_ context.Context) ([]cloudprovider.Instance, error) {
+	ng.mu.Lock()
+	defer ng.mu.Unlock()
+	ng.nodesCalls++
+	out := make([]cloudprovider.Instance, len(ng.instances))
+	copy(out, ng.instances)
+	return out, nil
+}
+
+func (ng *customInstancesNodeGroup) getNodesCalls() int {
+	ng.mu.Lock()
+	defer ng.mu.Unlock()
+	return ng.nodesCalls
+}
+
+func TestNewStaticAutoscalerSharesClusterObserverWithCSR(t *testing.T) {
+	now := time.Now()
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeStartupTime = 25 * time.Minute
+
+	provider := testprovider.NewTestCloudProviderBuilder().
+		WithHasInstance(func(string) (bool, error) { return true, nil }).
+		Build()
+	processors, _ := processorstest.NewTestProcessors(opts)
+	fakeLogRecorder, err := clusterstate_utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	assert.NoError(t, err)
+
+	autoscaler := NewStaticAutoscaler(
+		opts, nil, nil,
+		&ca_context.AutoscalingKubeClients{LogRecorder: fakeLogRecorder},
+		processors, nil, provider, nil, nil,
+		NewBackoff(), scaleupfailures.NewRegistry(),
+		nil, nil, nil, options.NodeDeleteOptions{}, nil, nil,
+		resourcequotas.TrackerOptions{}, resourcequotas.TrackerOptions{}, nil, nil,
+	)
+
+	assert.NotNil(t, autoscaler.clusterObserver)
+	assert.Same(t, autoscaler.clusterObserver, autoscaler.clusterStateRegistry.Observer())
+	assert.Same(t, autoscaler.clusterObserver, autoscaler.getObserver())
+
+	// MaxNodeStartupTime default propagates to the shared ClusterObserver (20m < 25m -> NotStarted).
+	unmanagedNode := BuildTestNode("unmanaged-node", 1000, 1000)
+	unmanagedNode.CreationTimestamp = metav1.NewTime(now.Add(-20 * time.Minute))
+	SetNodeReadyState(unmanagedNode, false, now.Add(-20*time.Minute))
+	assert.NoError(t, autoscaler.clusterStateRegistry.UpdateNodes(t.Context(), []*apiv1.Node{unmanagedNode}, now))
+	assert.Equal(t, []string{"unmanaged-node"}, autoscaler.clusterObserver.Latest().TotalReadiness.NotStarted)
+
+	// Struct-literal fallback to clusterStateRegistry.Observer() and nil-safe zero value.
+	fallback := &StaticAutoscaler{clusterStateRegistry: autoscaler.clusterStateRegistry}
+	assert.Same(t, autoscaler.clusterObserver, fallback.getObserver())
+	var empty StaticAutoscaler
+	assert.Nil(t, empty.getObserver())
+}
+
+func TestStaticAutoscalerReconcileUsesSharedClusterObserver(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	opts := config.DefaultAutoscalingOptions()
+	opts.NodeGroupDefaults.MaxNodeProvisionTime = 15 * time.Minute
+	opts.NodeGroupDefaults.MaxNodeStartupTime = 15 * time.Minute
+	opts.WriteStatusConfigMap = true
+
+	ng1Ready := BuildTestNode("ng1-ready", 1000, 1000)
+	SetNodeReadyState(ng1Ready, true, now.Add(-time.Hour))
+	ng1OldUnreg := BuildTestNode("ng1-old-unreg", 1000, 1000)
+	ng1ErrNode := BuildTestNode("ng1-create-err", 1000, 1000)
+
+	deletedNodes := make(chan string, 10)
+	provider := testprovider.NewTestCloudProviderBuilder().
+		WithOnScaleDown(func(ng, node string) error {
+			deletedNodes <- ng + "/" + node
+			return nil
+		}).
+		Build()
+	ng1 := &customInstancesNodeGroup{
+		TestNodeGroup: provider.BuildNodeGroup("ng1", 1, 10, 3, true, false, "", nil),
+		instances: []cloudprovider.Instance{
+			{Id: ng1Ready.Spec.ProviderID, Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceRunning}},
+			{Id: ng1OldUnreg.Spec.ProviderID, Status: &cloudprovider.InstanceStatus{State: cloudprovider.InstanceCreating}},
+			{Id: ng1ErrNode.Spec.ProviderID, Status: &cloudprovider.InstanceStatus{
+				State: cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{
+					ErrorClass: cloudprovider.OutOfResourcesErrorClass, ErrorCode: "QUOTA", ErrorMessage: "quota exceeded",
+				},
+			}},
+		},
+	}
+	provider.InsertNodeGroup(ng1)
+	provider.AddNode("ng1", ng1Ready)
+	provider.AddNode("ng1", ng1OldUnreg)
+	provider.AddNode("ng1", ng1ErrNode)
+
+	_, templateRegistry := processorstest.NewTestProcessors(opts)
+	processors := ca_processors.DefaultProcessors(opts)
+	fakeLogRecorder, err := clusterstate_utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
+	assert.NoError(t, err)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, nil, provider, newStaticAutoscalerProcessorCallbacks(), nil, templateRegistry)
+	assert.NoError(t, err)
+	autoscalingCtx.LogRecorder = fakeLogRecorder
+
+	sharedObs := observer.New(
+		provider,
+		observer.WithTimeoutConfig(processors.NodeGroupConfigProcessor),
+		observer.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker),
+	)
+	csr := clusterstate.NewNotifiedClusterStateRegistry(
+		provider, fakeLogRecorder, NewBackoff(), processors.NodeGroupConfigProcessor, templateRegistry,
+		clusterstate.WithConfig(clusterstate.ClusterStateRegistryConfig{MaxNodeStartupTime: opts.NodeGroupDefaults.MaxNodeStartupTime}),
+		clusterstate.WithClusterObserver(sharedObs),
+	)
+
+	// Observe at now - 30m so ng1-old-unreg exceeds 15m MaxNodeProvisionTime at now.
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{ng1Ready}, now.Add(-30*time.Minute)))
+	assert.Equal(t, 1, ng1.getNodesCalls())
+
+	autoscaler := &StaticAutoscaler{
+		AutoscalingContext:   &autoscalingCtx,
+		clusterStateRegistry: csr,
+		clusterObserver:      sharedObs,
+		processors:           processors,
+	}
+
+	// reconcileCluster reads unregistered nodes and creation errors from sharedObs and invalidates its cache.
+	aborted, aErr := autoscaler.reconcileCluster(ctx, now)
+	assert.Nil(t, aErr)
+	assert.True(t, aborted)
+
+	var gotDeleted []string
+	for len(deletedNodes) > 0 {
+		gotDeleted = append(gotDeleted, <-deletedNodes)
+	}
+	assert.ElementsMatch(t, []string{"ng1/ng1-old-unreg", "ng1/ng1-create-err"}, gotDeleted)
+
+	// Cache entry was invalidated during reconciliation, so the next Observe re-queries Nodes().
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{ng1Ready}, now))
+	assert.Equal(t, 2, ng1.getNodesCalls())
+
+	assert.NoError(t, autoscaler.Start())
+	autoscaler.ExitCleanUp()
 }
