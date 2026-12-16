@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package clusterstate
+package observer
 
 import (
 	"testing"
@@ -180,6 +180,21 @@ func TestClassifyRegisteredNode(t *testing.T) {
 
 func TestIsSuspendedNodeEdgeCases(t *testing.T) {
 	assert.False(t, isSuspendedNode(nil))
+	assert.False(t, isSuspendedNode(&apiv1.Node{}))
+	assert.False(t, isSuspendedNode(&apiv1.Node{
+		Status: apiv1.NodeStatus{
+			Conditions: []apiv1.NodeCondition{
+				{Type: apiv1.NodeReady, Status: apiv1.ConditionTrue},
+			},
+		},
+	}))
+	assert.False(t, isSuspendedNode(&apiv1.Node{
+		Status: apiv1.NodeStatus{
+			Conditions: []apiv1.NodeCondition{
+				{Type: suspendedNodeCondition, Status: apiv1.ConditionFalse},
+			},
+		},
+	}))
 	assert.False(t, isSuspendedNode(&apiv1.Node{
 		Status: apiv1.NodeStatus{
 			Conditions: []apiv1.NodeCondition{

@@ -28,6 +28,8 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroups/asyncnodegroups"
+	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 
 	apiv1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -44,11 +46,23 @@ type nodeInstancesCache interface {
 var _ nodeInstancesCache = (*utils.CloudProviderNodeInstancesCache)(nil)
 
 type observerOptions struct {
-	asyncChecker asyncnodegroups.AsyncNodeGroupStateChecker
+	timeoutConfig             TimeoutConfigGetter
+	asyncChecker              asyncnodegroups.AsyncNodeGroupStateChecker
+	defaultMaxNodeStartupTime time.Duration
 }
 
 // Option configures optional dependencies of ClusterObserver.
 type Option func(*observerOptions)
+
+// WithTimeoutConfig sets the per-node-group timeout configuration provider.
+// Passing nil leaves timeout configuration unset: registered nodes fall back to
+// defaultMaxNodeStartupTime, while unregistered nodes are still recorded in
+// Observation.UnregisteredNodes but excluded from Readiness.
+func WithTimeoutConfig(getter TimeoutConfigGetter) Option {
+	return func(o *observerOptions) {
+		o.timeoutConfig = getter
+	}
+}
 
 // WithAsyncNodeGroupStateChecker sets the checker used to distinguish
 // asynchronously-creating (upcoming) node groups from running node groups.
@@ -56,6 +70,16 @@ type Option func(*observerOptions)
 func WithAsyncNodeGroupStateChecker(checker asyncnodegroups.AsyncNodeGroupStateChecker) Option {
 	return func(o *observerOptions) {
 		o.asyncChecker = checker
+	}
+}
+
+// WithDefaultMaxNodeStartupTime sets the default maximum time from node registration
+// to readiness used when a node does not belong to any node group or its node group
+// options cannot be read. Passing a non-positive duration (<= 0) falls back to
+// MaxNodeStartupTime (15m).
+func WithDefaultMaxNodeStartupTime(d time.Duration) Option {
+	return func(o *observerOptions) {
+		o.defaultMaxNodeStartupTime = d
 	}
 }
 
@@ -86,9 +110,11 @@ func WithInvalidateCacheForNodeGroups(nodeGroupIDs ...string) ObserveOption {
 // concurrent readers. Writers (Observe and RefreshTargetSizes) are expected to be serialized by
 // the caller; concurrent calls remain memory-race-free without holding locks across RPCs.
 type ClusterObserver struct {
-	cloudProvider  cloudprovider.CloudProvider
-	asyncChecker   asyncnodegroups.AsyncNodeGroupStateChecker
-	instancesCache nodeInstancesCache
+	cloudProvider             cloudprovider.CloudProvider
+	timeoutConfig             TimeoutConfigGetter
+	asyncChecker              asyncnodegroups.AsyncNodeGroupStateChecker
+	instancesCache            nodeInstancesCache
+	defaultMaxNodeStartupTime time.Duration
 
 	interrupt chan struct{}
 	startOnce sync.Once
@@ -116,12 +142,17 @@ func New(cloudProvider cloudprovider.CloudProvider, opts ...Option) *ClusterObse
 	if cloudProvider != nil {
 		instancesCache = utils.NewCloudProviderNodeInstancesCache(cloudProvider)
 	}
+	if o.defaultMaxNodeStartupTime <= 0 {
+		o.defaultMaxNodeStartupTime = MaxNodeStartupTime
+	}
 	return &ClusterObserver{
-		cloudProvider:         cloudProvider,
-		asyncChecker:          o.asyncChecker,
-		instancesCache:        instancesCache,
-		interrupt:             make(chan struct{}),
-		unregisteredFirstSeen: make(map[string]time.Time),
+		cloudProvider:             cloudProvider,
+		timeoutConfig:             o.timeoutConfig,
+		asyncChecker:              o.asyncChecker,
+		instancesCache:            instancesCache,
+		defaultMaxNodeStartupTime: o.defaultMaxNodeStartupTime,
+		interrupt:                 make(chan struct{}),
+		unregisteredFirstSeen:     make(map[string]time.Time),
 	}
 }
 
@@ -209,7 +240,16 @@ func (o *ClusterObserver) Observe(ctx context.Context, nodes []*apiv1.Node, curr
 		return nil, err
 	}
 
+	deletedNodes := o.findDeletedNodes(ctx, nodes)
 	unregisteredNodes := o.resolveUnregisteredNodes(nodes, instances, currentTime)
+
+	registeredInputs := o.buildRegisteredInputs(ctx, nodes, deletedNodes)
+	unregisteredInputs := o.buildUnregisteredInputs(ctx, unregisteredNodes)
+
+	perNodeGroupReadiness, totalReadiness := classifyNodes(registeredInputs, unregisteredInputs, currentTime)
+	if len(totalReadiness.LongUnregistered) > 0 {
+		logger.V(3).Info("Found longUnregistered Nodes", "nodesCount", len(totalReadiness.LongUnregistered))
+	}
 
 	obs := &Observation{
 		RunningNodeGroups:              ngSnap.running,
@@ -217,6 +257,8 @@ func (o *ClusterObserver) Observe(ctx context.Context, nodes []*apiv1.Node, curr
 		upcomingNodeGroupTargetSizes:   ngSnap.upcomingTargets,
 		Instances:                      instances,
 		UnregisteredNodes:              unregisteredNodes,
+		PerNodeGroupReadiness:          perNodeGroupReadiness,
+		TotalReadiness:                 totalReadiness,
 		AutoscaledNodeGroupsCount:      ngSnap.autoscaledCount,
 		AutoprovisionedNodeGroupsCount: ngSnap.autoprovisionedCount,
 	}
@@ -252,6 +294,7 @@ func (o *ClusterObserver) RefreshTargetSizes(ctx context.Context) (*Observation,
 			upcomingNodeGroupTargetSizes: ngSnap.upcomingTargets,
 			Instances:                    make(map[string][]cloudprovider.Instance),
 			UnregisteredNodes:            make(map[string]UnregisteredNode),
+			PerNodeGroupReadiness:        make(map[string]Readiness),
 		}
 	}
 	o.latest.Store(obs)
@@ -337,6 +380,158 @@ func (o *ClusterObserver) resolveUnregisteredNodes(nodes []*apiv1.Node, instance
 		unregisteredNodes[u.Node.Name] = u
 	}
 	return unregisteredNodes
+}
+
+// buildRegisteredInputs resolves node group ownership, readiness, and per-node-group startup
+// timeouts (memoized per node group) for all non-nil Kubernetes nodes without holding any lock.
+func (o *ClusterObserver) buildRegisteredInputs(
+	ctx context.Context,
+	nodes []*apiv1.Node,
+	deletedNodes map[string]bool,
+) []registeredNodeInput {
+	logger := klog.FromContext(ctx)
+	defaultMaxNodeStartupTime := o.defaultMaxNodeStartupTime
+	if defaultMaxNodeStartupTime <= 0 {
+		defaultMaxNodeStartupTime = MaxNodeStartupTime
+	}
+
+	resolvedStartupTimes := make(map[string]time.Duration)
+	unknownStartupTimes := make(map[string]bool)
+	inputs := make([]registeredNodeInput, 0, len(nodes))
+
+	for _, node := range nodes {
+		if node == nil {
+			continue
+		}
+		nodeGroup, errNg := o.cloudProvider.NodeGroupForNode(ctx, node)
+		nr, errReady := kube_util.GetNodeReadiness(node)
+		maxNodeStartupTime := defaultMaxNodeStartupTime
+
+		var nodeGroupID string
+		// Node is most likely not autoscaled, however check the errors.
+		if errNg != nil || nodeGroup == nil {
+			if errNg != nil {
+				logger.Info("Failed to get nodegroup for node", "nodeName", node.Name, "err", errNg)
+			}
+			if errReady != nil {
+				logger.Info("Failed to get readiness info for node", "nodeName", node.Name, "err", errReady)
+			}
+		} else {
+			nodeGroupID = nodeGroup.Id()
+			maxNodeStartupTime = o.resolveMaxNodeStartupTime(ctx, nodeGroup, nodeGroupID, defaultMaxNodeStartupTime, resolvedStartupTimes, unknownStartupTimes)
+		}
+		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
+
+		inputs = append(inputs, registeredNodeInput{
+			node:               node,
+			nodeGroupID:        nodeGroupID,
+			readiness:          nr,
+			maxNodeStartupTime: maxNodeStartupTime,
+			isDeleted:          deletedNodes[node.Name],
+		})
+	}
+	return inputs
+}
+
+func (o *ClusterObserver) resolveMaxNodeStartupTime(
+	ctx context.Context,
+	nodeGroup cloudprovider.NodeGroup,
+	ngID string,
+	defaultStartupTime time.Duration,
+	resolved map[string]time.Duration,
+	unknown map[string]bool,
+) time.Duration {
+	if startupTime, ok := resolved[ngID]; ok {
+		return startupTime
+	}
+	if unknown[ngID] {
+		return defaultStartupTime
+	}
+	if o.timeoutConfig == nil {
+		unknown[ngID] = true
+		return defaultStartupTime
+	}
+	startupTime, err := o.timeoutConfig.GetMaxNodeStartupTime(ctx, nodeGroup)
+	if err != nil {
+		unknown[ngID] = true
+		return defaultStartupTime
+	}
+	resolved[ngID] = startupTime
+	return startupTime
+}
+
+// buildUnregisteredInputs resolves node group ownership and per-node-group provision timeouts
+// (memoized per node group) for unregistered cloud instances without holding any lock.
+func (o *ClusterObserver) buildUnregisteredInputs(ctx context.Context, unregisteredNodes map[string]UnregisteredNode) []unregisteredNodeInput {
+	logger := klog.FromContext(ctx)
+	if o.timeoutConfig == nil {
+		if len(unregisteredNodes) > 0 {
+			logger.Info("Skipping unregistered node readiness classification: timeout config is nil", "unregisteredNodesCount", len(unregisteredNodes))
+		}
+		return nil
+	}
+
+	provisionTimes := make(map[string]time.Duration)
+	provisionErrs := make(map[string]error)
+	inputs := make([]unregisteredNodeInput, 0, len(unregisteredNodes))
+	for _, unregistered := range unregisteredNodes {
+		nodeGroup, errNg := o.cloudProvider.NodeGroupForNode(ctx, unregistered.Node)
+		if errNg != nil {
+			logger.Info("Failed to get nodegroup for node", "nodeName", unregistered.Node.Name, "err", errNg)
+			continue
+		}
+		if nodeGroup == nil {
+			logger.Info("Nodegroup is nil for node", "nodeName", unregistered.Node.Name)
+			continue
+		}
+		ngID := nodeGroup.Id()
+		maxNodeProvisionTime, known := provisionTimes[ngID]
+		if !known {
+			if err, failed := provisionErrs[ngID]; failed {
+				logger.Info("Failed to get maxNodeProvisionTime for node in node group", "nodeName", unregistered.Node.Name, "nodeGroupId", ngID, "err", err)
+				continue
+			}
+			var err error
+			maxNodeProvisionTime, err = o.timeoutConfig.GetMaxNodeProvisionTime(ctx, nodeGroup)
+			if err != nil {
+				provisionErrs[ngID] = err
+				logger.Info("Failed to get maxNodeProvisionTime for node in node group", "nodeName", unregistered.Node.Name, "nodeGroupId", ngID, "err", err)
+				continue
+			}
+			provisionTimes[ngID] = maxNodeProvisionTime
+		}
+		inputs = append(inputs, unregisteredNodeInput{
+			node:                 unregistered,
+			nodeGroupID:          ngID,
+			maxNodeProvisionTime: maxNodeProvisionTime,
+		})
+	}
+	return inputs
+}
+
+func (o *ClusterObserver) findDeletedNodes(ctx context.Context, allNodes []*apiv1.Node) map[string]bool {
+	deletedNodes := make(map[string]bool)
+	for _, node := range allNodes {
+		if node == nil {
+			continue
+		}
+		if !o.hasCloudProviderInstance(ctx, node) {
+			deletedNodes[node.Name] = true
+		}
+	}
+	return deletedNodes
+}
+
+func (o *ClusterObserver) hasCloudProviderInstance(ctx context.Context, node *apiv1.Node) bool {
+	logger := klog.FromContext(ctx)
+	exists, err := o.cloudProvider.HasInstance(ctx, node)
+	if err == nil {
+		return exists
+	}
+	if !errors.Is(err, cloudprovider.ErrNotImplemented) {
+		logger.Info("Failed to check cloud provider has instance", "nodeName", node.Name, "err", err)
+	}
+	return !taints.HasToBeDeletedTaint(node)
 }
 
 // commitObservation linearizes history updates and atomic snapshot publication under historyMu (zero RPCs).

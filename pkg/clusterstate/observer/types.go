@@ -19,6 +19,7 @@ limitations under the License.
 package observer
 
 import (
+	"context"
 	"slices"
 	"time"
 
@@ -84,6 +85,16 @@ type UnregisteredNode struct {
 	UnregisteredSince time.Time
 }
 
+// TimeoutConfigGetter retrieves per-node-group provisioning and startup timeout configuration.
+type TimeoutConfigGetter interface {
+	// GetMaxNodeProvisionTime returns the maximum time a newly provisioned instance in nodeGroup
+	// is allowed to take before registering as a Kubernetes node.
+	GetMaxNodeProvisionTime(ctx context.Context, nodeGroup cloudprovider.NodeGroup) (time.Duration, error)
+	// GetMaxNodeStartupTime returns the maximum time a registered node in nodeGroup is allowed
+	// to take before becoming ready.
+	GetMaxNodeStartupTime(ctx context.Context, nodeGroup cloudprovider.NodeGroup) (time.Duration, error)
+}
+
 // Observation is an immutable snapshot of cluster and cloud provider state captured by ClusterObserver.
 // Callers must treat all maps, slices, and pointed-to objects inside Observation as read-only.
 type Observation struct {
@@ -102,12 +113,32 @@ type Observation struct {
 	// UnregisteredNodes maps node name to unregistered node metadata with preserved first-seen timestamps.
 	UnregisteredNodes map[string]UnregisteredNode
 
+	// PerNodeGroupReadiness maps node group ID to its readiness classification in this observation.
+	PerNodeGroupReadiness map[string]Readiness
+	// TotalReadiness is the cluster-wide readiness classification across all nodes.
+	TotalReadiness Readiness
+
 	// AutoscaledNodeGroupsCount is the number of non-autoprovisioned running node groups
 	// counted during the last Observe call (carried forward by RefreshTargetSizes).
 	AutoscaledNodeGroupsCount int
 	// AutoprovisionedNodeGroupsCount is the number of autoprovisioned running node groups
 	// counted during the last Observe call (carried forward by RefreshTargetSizes).
 	AutoprovisionedNodeGroupsCount int
+}
+
+// AutoscaledNodesCount calculates and returns the actual and the target number of nodes
+// belonging to autoscaled running node groups in the observation.
+func (o *Observation) AutoscaledNodesCount() (currentSize, targetSize int) {
+	if o == nil {
+		return 0, 0
+	}
+	for _, target := range o.TargetSizes {
+		targetSize += target
+	}
+	for _, readiness := range o.PerNodeGroupReadiness {
+		currentSize += len(readiness.Registered) - len(readiness.NotStarted)
+	}
+	return currentSize, targetSize
 }
 
 // UnregisteredNodesList returns a newly allocated slice of all unregistered nodes in the observation,
