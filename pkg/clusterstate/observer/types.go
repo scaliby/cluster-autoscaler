@@ -93,6 +93,55 @@ type Observation struct {
 	TargetSizes map[string]int
 
 	upcomingNodeGroupTargetSizes map[string]int
+
+	// Instances maps node group ID to cloud provider instances from the current observation.
+	Instances map[string][]cloudprovider.Instance
+	// PreviousInstances maps node group ID to cloud provider instances from the prior observation.
+	PreviousInstances map[string][]cloudprovider.Instance
+
+	// UnregisteredNodes maps node name to unregistered node metadata with preserved first-seen timestamps.
+	UnregisteredNodes map[string]UnregisteredNode
+
+	// AutoscaledNodeGroupsCount is the number of non-autoprovisioned running node groups
+	// counted during the last Observe call (carried forward by RefreshTargetSizes).
+	AutoscaledNodeGroupsCount int
+	// AutoprovisionedNodeGroupsCount is the number of autoprovisioned running node groups
+	// counted during the last Observe call (carried forward by RefreshTargetSizes).
+	AutoprovisionedNodeGroupsCount int
+}
+
+// UnregisteredNodesList returns a newly allocated slice of all unregistered nodes in the observation,
+// with each Node deep-copied so callers cannot mutate the published Observation snapshot.
+func (o *Observation) UnregisteredNodesList() []UnregisteredNode {
+	if o == nil {
+		return []UnregisteredNode{}
+	}
+	result := make([]UnregisteredNode, 0, len(o.UnregisteredNodes))
+	for _, unregistered := range o.UnregisteredNodes {
+		copied := unregistered
+		if unregistered.Node != nil {
+			copied.Node = unregistered.Node.DeepCopy()
+		}
+		result = append(result, copied)
+	}
+	return result
+}
+
+// CreatedNodesWithErrors returns a map from node group ID to fake nodes for instances
+// that reported a creation error.
+func (o *Observation) CreatedNodesWithErrors() map[string][]*apiv1.Node {
+	nodesWithCreateErrors := make(map[string][]*apiv1.Node)
+	if o == nil {
+		return nodesWithCreateErrors
+	}
+	for nodeGroupID, nodeGroupInstances := range o.Instances {
+		for _, instance := range nodeGroupInstances {
+			if instance.Status != nil && instance.Status.State == cloudprovider.InstanceCreating && instance.Status.ErrorInfo != nil {
+				nodesWithCreateErrors[nodeGroupID] = append(nodesWithCreateErrors[nodeGroupID], FakeNode(instance, cloudprovider.FakeNodeCreateError))
+			}
+		}
+	}
+	return nodesWithCreateErrors
 }
 
 // AllTargetSizes returns a newly allocated map containing observed target sizes for both

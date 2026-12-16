@@ -743,7 +743,7 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now)
 	assert.NoError(t, err)
 	clusterstate.RegisterScaleUp(context.Background(), ng1, 1, now.Add(time.Minute))
-	clusterstate.updateReadinessStats(context.Background(), now.Add(16*time.Minute))
+	clusterstate.updateReadinessStats(context.Background(), clusterstate.latestObservation(), now.Add(16*time.Minute))
 	assert.Equal(t, []string{"ng1-3"}, clusterstate.GetClusterReadiness().LongUnregistered)
 	assert.True(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
@@ -751,8 +751,8 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	assert.True(t, ok)
 	assert.Equal(t, -1, upcoming)
 	ignoreUnregisteredBefore := clusterstate.scaleUpRequests["ng1"].IgnoreUnregisteredBefore
-	assert.False(t, clusterstate.unregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
-	assert.False(t, clusterstate.areThereUpcomingNodesInNodeGroup(context.Background(), "ng1", ignoreUnregisteredBefore))
+	assert.False(t, clusterstate.latestObservation().UnregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
+	assert.False(t, clusterstate.areThereUpcomingNodesInNodeGroup(context.Background(), "ng1", ignoreUnregisteredBefore, clusterstate.latestObservation()))
 	assert.False(t, clusterstate.IsNodeGroupScalingUp(context.Background(), "ng1"))
 }
 

@@ -41,7 +41,6 @@ import (
 
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/sets"
 
 	klog "k8s.io/klog/v2"
 )
@@ -125,28 +124,23 @@ type TemplateNodeInfoRegistry interface {
 // ClusterStateRegistry is a structure to keep track the current state of the cluster.
 type ClusterStateRegistry struct {
 	sync.Mutex
-	config                             ClusterStateRegistryConfig
-	observer                           *observer.ClusterObserver
-	scaleUpRequests                    map[string]*ScaleUpRequest // nodeGroupName -> ScaleUpRequest
-	nodes                              []*apiv1.Node
-	cloudProvider                      cloudprovider.CloudProvider
-	perNodeGroupReadiness              map[string]Readiness
-	totalReadiness                     Readiness
-	acceptableRanges                   map[string]acceptableRange
-	unknownTargetSizes                 map[string]bool // Running node groups whose target size couldn't be determined in the last update.
-	incorrectNodeGroupSizes            map[string]IncorrectNodeGroupSize
-	unregisteredNodes                  map[string]UnregisteredNode
-	deletedNodes                       map[string]struct{}
-	candidatesForScaleDown             map[string][]string
-	lastStatus                         *api.ClusterAutoscalerStatus
-	lastScaleDownUpdateTime            time.Time
-	logRecorder                        *utils.LogEventRecorder
-	cloudProviderNodeInstances         map[string][]cloudprovider.Instance
-	previousCloudProviderNodeInstances map[string][]cloudprovider.Instance
-	cloudProviderNodeInstancesCache    *utils.CloudProviderNodeInstancesCache
-	interrupt                          chan struct{}
-	nodeGroupConfigProcessor           nodegroupconfig.NodeGroupConfigProcessor
-	asyncNodeGroupStateChecker         asyncnodegroups.AsyncNodeGroupStateChecker
+	config                     ClusterStateRegistryConfig
+	observer                   *observer.ClusterObserver
+	scaleUpRequests            map[string]*ScaleUpRequest // nodeGroupName -> ScaleUpRequest
+	nodes                      []*apiv1.Node
+	cloudProvider              cloudprovider.CloudProvider
+	perNodeGroupReadiness      map[string]Readiness
+	totalReadiness             Readiness
+	acceptableRanges           map[string]acceptableRange
+	unknownTargetSizes         map[string]bool // Running node groups whose target size couldn't be determined in the last update.
+	incorrectNodeGroupSizes    map[string]IncorrectNodeGroupSize
+	deletedNodes               map[string]struct{}
+	candidatesForScaleDown     map[string][]string
+	lastStatus                 *api.ClusterAutoscalerStatus
+	lastScaleDownUpdateTime    time.Time
+	logRecorder                *utils.LogEventRecorder
+	nodeGroupConfigProcessor   nodegroupconfig.NodeGroupConfigProcessor
+	asyncNodeGroupStateChecker asyncnodegroups.AsyncNodeGroupStateChecker
 
 	templateNodeInfoRegistry TemplateNodeInfoRegistry
 	backoff                  backoff.Backoff
@@ -225,27 +219,24 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 	)
 
 	return &ClusterStateRegistry{
-		observer:                        clusterObserver,
-		scaleUpRequests:                 make(map[string]*ScaleUpRequest),
-		nodes:                           make([]*apiv1.Node, 0),
-		templateNodeInfoRegistry:        templateNodeInfoRegistry,
-		cloudProvider:                   cloudProvider,
-		config:                          registryOpts.config,
-		perNodeGroupReadiness:           make(map[string]Readiness),
-		acceptableRanges:                make(map[string]acceptableRange),
-		incorrectNodeGroupSizes:         make(map[string]IncorrectNodeGroupSize),
-		unregisteredNodes:               make(map[string]UnregisteredNode),
-		deletedNodes:                    make(map[string]struct{}),
-		candidatesForScaleDown:          make(map[string][]string),
-		backoff:                         backoff,
-		lastStatus:                      utils.EmptyClusterAutoscalerStatus(),
-		logRecorder:                     logRecorder,
-		cloudProviderNodeInstancesCache: utils.NewCloudProviderNodeInstancesCache(cloudProvider),
-		interrupt:                       make(chan struct{}),
-		scaleUpFailures:                 registryOpts.scaleUpFailures,
-		nodeGroupConfigProcessor:        nodeGroupConfigProcessor,
-		asyncNodeGroupStateChecker:      registryOpts.asyncNodeGroupStateChecker,
-		scaleStateNotifier:              registryOpts.scaleStateNotifier,
+		observer:                   clusterObserver,
+		scaleUpRequests:            make(map[string]*ScaleUpRequest),
+		nodes:                      make([]*apiv1.Node, 0),
+		templateNodeInfoRegistry:   templateNodeInfoRegistry,
+		cloudProvider:              cloudProvider,
+		config:                     registryOpts.config,
+		perNodeGroupReadiness:      make(map[string]Readiness),
+		acceptableRanges:           make(map[string]acceptableRange),
+		incorrectNodeGroupSizes:    make(map[string]IncorrectNodeGroupSize),
+		deletedNodes:               make(map[string]struct{}),
+		candidatesForScaleDown:     make(map[string][]string),
+		backoff:                    backoff,
+		lastStatus:                 utils.EmptyClusterAutoscalerStatus(),
+		logRecorder:                logRecorder,
+		scaleUpFailures:            registryOpts.scaleUpFailures,
+		nodeGroupConfigProcessor:   nodeGroupConfigProcessor,
+		asyncNodeGroupStateChecker: registryOpts.asyncNodeGroupStateChecker,
+		scaleStateNotifier:         registryOpts.scaleStateNotifier,
 	}
 }
 
@@ -260,12 +251,23 @@ func NewNotifiedClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, 
 
 // Start starts components running in background.
 func (csr *ClusterStateRegistry) Start() {
-	csr.cloudProviderNodeInstancesCache.Start(csr.interrupt)
+	if csr.observer != nil {
+		csr.observer.Start()
+	}
 }
 
 // Stop stops components running in background.
 func (csr *ClusterStateRegistry) Stop() {
-	close(csr.interrupt)
+	if csr.observer != nil {
+		csr.observer.Stop()
+	}
+}
+
+func (csr *ClusterStateRegistry) latestObservation() *observer.Observation {
+	if csr.observer == nil {
+		return nil
+	}
+	return csr.observer.Latest()
 }
 
 // RegisterScaleUp registers scale-up for give node group
@@ -347,7 +349,7 @@ type failedScaleUp struct {
 }
 
 // To be executed under a lock.
-func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, currentTime time.Time) []failedScaleUp {
+func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, obs *observer.Observation, currentTime time.Time) []failedScaleUp {
 	// clean up stale backoff info
 	logger := klog.FromContext(ctx)
 	csr.backoff.RemoveStaleBackoffData(currentTime)
@@ -357,7 +359,7 @@ func (csr *ClusterStateRegistry) updateScaleRequests(ctx context.Context, curren
 		if csr.asyncNodeGroupStateChecker.IsUpcoming(scaleUpRequest.NodeGroup) {
 			continue
 		}
-		if !csr.areThereUpcomingNodesInNodeGroup(ctx, nodeGroupName, scaleUpRequest.IgnoreUnregisteredBefore) {
+		if !csr.areThereUpcomingNodesInNodeGroup(ctx, nodeGroupName, scaleUpRequest.IgnoreUnregisteredBefore, obs) {
 			// scale up finished successfully, remove request
 			delete(csr.scaleUpRequests, nodeGroupName)
 			logger.V(4).Info("Scale up in group finished successfully", "nodeGroupName", nodeGroupName, "duration", currentTime.Sub(scaleUpRequest.Time))
@@ -449,27 +451,20 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 	if csr.observer == nil {
 		return errors.New("cluster observer is nil")
 	}
-	csr.updateNodeGroupMetrics(ctx)
-	obs, err := csr.observer.RefreshTargetSizes(ctx)
-	allTargetSizes := obs.AllTargetSizes()
-	if err != nil {
-		logger := klog.FromContext(ctx)
-		logger.Info("Failed to get target sizes for some node groups", "err", err)
-		if len(allTargetSizes) == 0 {
-			return err
-		}
-	}
-	metrics.UpdateNodeGroupTargetSize(allTargetSizes)
+	// Snapshot scaling-up node group IDs under csr.Lock, then release before invoking Observe (which runs cloud RPCs).
+	csr.Lock()
+	scalingUpIDs := csr.scalingUpNodeGroupIDsLocked(ctx)
+	csr.Unlock()
 
-	cloudProviderNodeInstances, err := csr.getCloudProviderNodeInstances(ctx)
+	obs, err := csr.observer.Observe(ctx, nodes, currentTime, observer.WithInvalidateCacheForNodeGroups(scalingUpIDs...))
 	if err != nil {
 		return err
 	}
-	failedScaleUps := csr.updateClusterStateRegistry(ctx, nodes,
-		cloudProviderNodeInstances,
-		currentTime,
-		obs,
-	)
+
+	metrics.UpdateNodeGroupsCount(obs.AutoscaledNodeGroupsCount, obs.AutoprovisionedNodeGroupsCount)
+	metrics.UpdateNodeGroupTargetSize(obs.AllTargetSizes())
+
+	failedScaleUps := csr.updateClusterStateRegistry(ctx, nodes, obs, currentTime)
 
 	// Notify outside the ClusterStateRegistry lock, because observers may take their own locks.
 	for _, f := range failedScaleUps {
@@ -478,26 +473,39 @@ func (csr *ClusterStateRegistry) UpdateNodes(ctx context.Context, nodes []*apiv1
 	return nil
 }
 
+func (csr *ClusterStateRegistry) scalingUpNodeGroupIDsLocked(ctx context.Context) []string {
+	if len(csr.scaleUpRequests) == 0 {
+		return nil
+	}
+	obs := csr.latestObservation()
+	ids := make([]string, 0, len(csr.scaleUpRequests))
+	for ngID, req := range csr.scaleUpRequests {
+		if csr.asyncNodeGroupStateChecker != nil && req != nil && req.NodeGroup != nil && csr.asyncNodeGroupStateChecker.IsUpcoming(req.NodeGroup) {
+			continue
+		}
+		if csr.isNodeGroupScalingUpWithObs(ctx, ngID, obs) {
+			ids = append(ids, ngID)
+		}
+	}
+	return ids
+}
+
 func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context, nodes []*apiv1.Node,
-	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, obs *observer.Observation) []failedScaleUp {
+	obs *observer.Observation, currentTime time.Time) []failedScaleUp {
 	cloudProviderNodesRemoved := csr.getCloudProviderDeletedNodes(ctx, nodes)
-	notRegistered := getNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
 
 	csr.Lock()
 	defer csr.Unlock()
 	csr.nodes = nodes
-	csr.previousCloudProviderNodeInstances = csr.cloudProviderNodeInstances
-	csr.cloudProviderNodeInstances = cloudProviderNodeInstances
 
-	csr.updateUnregisteredNodes(notRegistered)
 	csr.updateCloudProviderDeletedNodes(cloudProviderNodesRemoved)
-	csr.updateReadinessStats(ctx, currentTime)
+	csr.updateReadinessStats(ctx, obs, currentTime)
 
 	// update acceptable ranges based on requests from last loop and targetSizes
 	// updateScaleRequests relies on acceptableRanges being up to date
 	csr.updateAcceptableRanges(obs)
-	failedScaleUps := csr.updateScaleRequests(ctx, currentTime)
-	failedScaleUps = append(failedScaleUps, csr.handleInstanceCreationErrors(ctx, currentTime)...)
+	failedScaleUps := csr.updateScaleRequests(ctx, obs, currentTime)
+	failedScaleUps = append(failedScaleUps, csr.handleInstanceCreationErrors(ctx, obs, currentTime)...)
 	//  recalculate acceptable ranges after removing timed out requests
 	csr.updateAcceptableRanges(obs)
 	csr.updateIncorrectNodeGroupSizes(ctx, currentTime)
@@ -569,20 +577,6 @@ func (csr *ClusterStateRegistry) IsNodeGroupHealthy(ctx context.Context, nodeGro
 	return true
 }
 
-// updateNodeGroupMetrics looks at NodeGroups provided by cloudprovider and updates corresponding metrics
-func (csr *ClusterStateRegistry) updateNodeGroupMetrics(ctx context.Context) {
-	autoscaled := 0
-	autoprovisioned := 0
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
-		if nodeGroup.Autoprovisioned(ctx) {
-			autoprovisioned++
-		} else {
-			autoscaled++
-		}
-	}
-	metrics.UpdateNodeGroupsCount(autoscaled, autoprovisioned)
-}
-
 // BackoffStatusForNodeGroup queries the backoff status of the node group
 func (csr *ClusterStateRegistry) BackoffStatusForNodeGroup(ctx context.Context, nodeGroup cloudprovider.NodeGroup, now time.Time) backoff.Status {
 	logger := klog.FromContext(ctx)
@@ -638,16 +632,18 @@ func (csr *ClusterStateRegistry) getUpcomingNodesInNodeGroup(ctx context.Context
 	return calculateUpcomingNodesInNodeGroup(readiness, acceptable), true
 }
 
-func (csr *ClusterStateRegistry) areThereUpcomingNodesInNodeGroup(ctx context.Context, nodeGroupName string, ignoreUnregisteredBefore time.Time) bool {
+func (csr *ClusterStateRegistry) areThereUpcomingNodesInNodeGroup(ctx context.Context, nodeGroupName string, ignoreUnregisteredBefore time.Time, obs *observer.Observation) bool {
 	upcoming, ok := csr.getUpcomingNodesInNodeGroup(ctx, nodeGroupName)
 	if !ok {
 		// An unknown target size doesn't mean that the scale-up has finished. Keep waiting for it, until it times out.
 		return csr.unknownTargetSizes[nodeGroupName]
 	}
 	// Long-unregistered nodes aren't upcoming, but the ones added by this request haven't fulfilled it.
-	for _, name := range csr.perNodeGroupReadiness[nodeGroupName].LongUnregistered {
-		if !csr.unregisteredNodes[name].UnregisteredSince.Before(ignoreUnregisteredBefore) {
-			upcoming++
+	if obs != nil {
+		for _, name := range csr.perNodeGroupReadiness[nodeGroupName].LongUnregistered {
+			if !obs.UnregisteredNodes[name].UnregisteredSince.Before(ignoreUnregisteredBefore) {
+				upcoming++
+			}
 		}
 	}
 	return upcoming > 0
@@ -670,11 +666,15 @@ func (csr *ClusterStateRegistry) IsNodeGroupAtTargetSize(nodeGroupName string) b
 
 // IsNodeGroupScalingUp returns true if the node group is currently scaling up.
 func (csr *ClusterStateRegistry) IsNodeGroupScalingUp(ctx context.Context, nodeGroupName string) bool {
+	return csr.isNodeGroupScalingUpWithObs(ctx, nodeGroupName, csr.latestObservation())
+}
+
+func (csr *ClusterStateRegistry) isNodeGroupScalingUpWithObs(ctx context.Context, nodeGroupName string, obs *observer.Observation) bool {
 	scaleUpRequest, found := csr.scaleUpRequests[nodeGroupName]
 	if !found {
 		return false
 	}
-	return csr.areThereUpcomingNodesInNodeGroup(ctx, nodeGroupName, scaleUpRequest.IgnoreUnregisteredBefore)
+	return csr.areThereUpcomingNodesInNodeGroup(ctx, nodeGroupName, scaleUpRequest.IgnoreUnregisteredBefore, obs)
 }
 
 // HasNodeGroupStartedScaleUp returns true if the node group has started scale up regardless
@@ -734,7 +734,7 @@ func (csr *ClusterStateRegistry) updateAcceptableRanges(obs *observer.Observatio
 // Readiness contains readiness information about a group of nodes.
 type Readiness = observer.Readiness
 
-func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, currentTime time.Time) {
+func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, obs *observer.Observation, currentTime time.Time) {
 	logger := klog.FromContext(ctx)
 	perNodeGroup := make(map[string]Readiness)
 	total := Readiness{Time: currentTime}
@@ -794,7 +794,11 @@ func (csr *ClusterStateRegistry) updateReadinessStats(ctx context.Context, curre
 		total = update(total, node, nr)
 	}
 
-	for _, unregistered := range csr.unregisteredNodes {
+	var unregisteredNodes map[string]UnregisteredNode
+	if obs != nil {
+		unregisteredNodes = obs.UnregisteredNodes
+	}
+	for _, unregistered := range unregisteredNodes {
 		nodeGroup, errNg := csr.cloudProvider.NodeGroupForNode(ctx, unregistered.Node)
 		if errNg != nil {
 			logger.Info("Failed to get nodegroup for node", "nodeName", unregistered.Node.Name, "err", errNg)
@@ -870,28 +874,9 @@ func (csr *ClusterStateRegistry) updateIncorrectNodeGroupSizes(ctx context.Conte
 	csr.incorrectNodeGroupSizes = result
 }
 
-func (csr *ClusterStateRegistry) updateUnregisteredNodes(unregisteredNodes []UnregisteredNode) {
-	result := make(map[string]UnregisteredNode)
-	for _, unregistered := range unregisteredNodes {
-		if prev, found := csr.unregisteredNodes[unregistered.Node.Name]; found {
-			result[unregistered.Node.Name] = prev
-		} else {
-			result[unregistered.Node.Name] = unregistered
-		}
-	}
-	csr.unregisteredNodes = result
-}
-
 // GetUnregisteredNodes returns a list of all unregistered nodes.
 func (csr *ClusterStateRegistry) GetUnregisteredNodes() []UnregisteredNode {
-	csr.Lock()
-	defer csr.Unlock()
-
-	result := make([]UnregisteredNode, 0, len(csr.unregisteredNodes))
-	for _, unregistered := range csr.unregisteredNodes {
-		result = append(result, unregistered)
-	}
-	return result
+	return csr.latestObservation().UnregisteredNodesList()
 }
 
 func (csr *ClusterStateRegistry) updateCloudProviderDeletedNodes(deletedNodes []*apiv1.Node) {
@@ -1224,43 +1209,6 @@ func (csr *ClusterStateRegistry) getRunningNodeGroups(ctx context.Context) []clo
 	return result
 }
 
-// getCloudProviderNodeInstances returns map keyed on node group id where value is list of node instances
-// as returned by NodeGroup.Nodes().
-func (csr *ClusterStateRegistry) getCloudProviderNodeInstances(ctx context.Context) (map[string][]cloudprovider.Instance, error) {
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
-		if csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id()) {
-			csr.cloudProviderNodeInstancesCache.InvalidateCacheEntry(ctx, nodeGroup)
-		}
-	}
-	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstances(ctx)
-}
-
-// Calculates which of the existing cloud provider nodes are not yet registered in Kubernetes.
-// As we are expecting for those instances to be Ready soon (O(~minutes)), to speed up the scaling process,
-// we are injecting a temporary, fake nodes to continue scaling based on in-memory cluster state.
-func getNotRegisteredNodes(allNodes []*apiv1.Node, cloudProviderNodeInstances map[string][]cloudprovider.Instance, time time.Time) []UnregisteredNode {
-	registered := sets.NewString()
-	for _, node := range allNodes {
-		registered.Insert(node.Spec.ProviderID)
-	}
-	notRegistered := make([]UnregisteredNode, 0)
-	for _, instances := range cloudProviderNodeInstances {
-		for _, instance := range instances {
-			if !registered.Has(instance.Id) && expectedToRegister(instance) {
-				notRegistered = append(notRegistered, UnregisteredNode{
-					Node:              FakeNode(instance, cloudprovider.FakeNodeUnregistered),
-					UnregisteredSince: time,
-				})
-			}
-		}
-	}
-	return notRegistered
-}
-
-func expectedToRegister(instance cloudprovider.Instance) bool {
-	return instance.Status == nil || (instance.Status.State != cloudprovider.InstanceDeleting && instance.Status.ErrorInfo == nil)
-}
-
 // Calculates which of the registered nodes in Kubernetes that do not exist in cloud provider.
 func (csr *ClusterStateRegistry) getCloudProviderDeletedNodes(ctx context.Context, allNodes []*apiv1.Node) []*apiv1.Node {
 	nodesRemoved := make([]*apiv1.Node, 0)
@@ -1300,14 +1248,17 @@ func (csr *ClusterStateRegistry) GetAutoscaledNodesCount() (currentSize, targetS
 }
 
 // To be executed under a lock.
-func (csr *ClusterStateRegistry) handleInstanceCreationErrors(ctx context.Context, currentTime time.Time) []failedScaleUp {
-	nodeGroups := csr.getRunningNodeGroups(ctx)
+func (csr *ClusterStateRegistry) handleInstanceCreationErrors(ctx context.Context, obs *observer.Observation, currentTime time.Time) []failedScaleUp {
+	if obs == nil {
+		return nil
+	}
 
 	var failedScaleUps []failedScaleUp
-	for _, nodeGroup := range nodeGroups {
+	for _, nodeGroup := range obs.RunningNodeGroups {
 		failedScaleUps = append(failedScaleUps, csr.handleInstanceCreationErrorsForNodeGroup(ctx, nodeGroup,
-			csr.cloudProviderNodeInstances[nodeGroup.Id()],
-			csr.previousCloudProviderNodeInstances[nodeGroup.Id()],
+			obs.Instances[nodeGroup.Id()],
+			obs.PreviousInstances[nodeGroup.Id()],
+			obs,
 			currentTime)...)
 	}
 	return failedScaleUps
@@ -1318,6 +1269,7 @@ func (csr *ClusterStateRegistry) handleInstanceCreationErrorsForNodeGroup(
 	nodeGroup cloudprovider.NodeGroup,
 	currentInstances []cloudprovider.Instance,
 	previousInstances []cloudprovider.Instance,
+	obs *observer.Observation,
 	currentTime time.Time) []failedScaleUp {
 
 	logger := klog.FromContext(ctx)
@@ -1345,7 +1297,7 @@ func (csr *ClusterStateRegistry) handleInstanceCreationErrorsForNodeGroup(
 			}
 		}
 		logger.V(1).Info("Failed adding nodes to group", "instancesCount", len(instances), "previouslyUnseenInstancesCount", len(unseenInstanceIds), "nodeGroupId", nodeGroup.Id(), "errorCode", errorCode, "errorMessages", currentUniqueErrorMessagesForErrorCode[errorCode])
-		if len(unseenInstanceIds) > 0 && csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id()) {
+		if len(unseenInstanceIds) > 0 && csr.isNodeGroupScalingUpWithObs(ctx, nodeGroup.Id(), obs) {
 			csr.logRecorder.Eventf(
 				apiv1.EventTypeWarning,
 				"ScaleUpFailed",
@@ -1426,29 +1378,21 @@ func (csr *ClusterStateRegistry) buildInstanceToErrorCodeMappings(instances []cl
 
 // GetCreatedNodesWithErrors returns a map from node group id to list of nodes which reported a create error.
 func (csr *ClusterStateRegistry) GetCreatedNodesWithErrors() map[string][]*apiv1.Node {
-	csr.Lock()
-	defer csr.Unlock()
-
-	nodesWithCreateErrors := make(map[string][]*apiv1.Node)
-	for nodeGroupId, nodeGroupInstances := range csr.cloudProviderNodeInstances {
-		_, _, instancesByErrorCode := csr.buildInstanceToErrorCodeMappings(nodeGroupInstances)
-		for _, instances := range instancesByErrorCode {
-			for _, instance := range instances {
-				nodesWithCreateErrors[nodeGroupId] = append(nodesWithCreateErrors[nodeGroupId], FakeNode(instance, cloudprovider.FakeNodeCreateError))
-			}
-		}
-	}
-	return nodesWithCreateErrors
+	return csr.latestObservation().CreatedNodesWithErrors()
 }
 
 // RefreshCloudProviderNodeInstancesCache refreshes cloud provider node instances cache.
 func (csr *ClusterStateRegistry) RefreshCloudProviderNodeInstancesCache() {
-	csr.cloudProviderNodeInstancesCache.Refresh(context.TODO())
+	if csr.observer != nil {
+		csr.observer.RefreshNodeInstancesCache(context.TODO())
+	}
 }
 
 // InvalidateNodeInstancesCacheEntry removes a node group from the cloud provider node instances cache.
 func (csr *ClusterStateRegistry) InvalidateNodeInstancesCacheEntry(ctx context.Context, nodeGroup cloudprovider.NodeGroup) {
-	csr.cloudProviderNodeInstancesCache.InvalidateCacheEntry(ctx, nodeGroup)
+	if csr.observer != nil {
+		csr.observer.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+	}
 }
 
 // FakeNode creates a fake node with Name and ProviderID populated and FakeNodeReasonAnnotation added.
