@@ -162,6 +162,7 @@ type NodeGroupScalingSafety struct {
 
 type options struct {
 	config                     ClusterStateRegistryConfig
+	clusterObserver            *observer.ClusterObserver
 	asyncNodeGroupStateChecker asyncnodegroups.AsyncNodeGroupStateChecker
 	scaleUpFailures            *scaleupfailures.Registry
 	scaleStateNotifier         *nodegroupchange.NodeGroupChangeObserversList
@@ -174,6 +175,20 @@ type Option func(*options)
 func WithConfig(config ClusterStateRegistryConfig) Option {
 	return func(o *options) {
 		o.config = config
+	}
+}
+
+// WithClusterObserver configures ClusterStateRegistry to use a caller-provided ClusterObserver
+// instead of constructing a private one. When a non-nil observer is provided, the caller is
+// responsible for configuring it with matching cloudProvider, asyncNodeGroupStateChecker,
+// timeout configuration, and default MaxNodeStartupTime (observer-specific options passed to
+// NewClusterStateRegistry are not re-applied to the injected observer). Passing nil falls back
+// to constructing an internal ClusterObserver.
+func WithClusterObserver(obs *observer.ClusterObserver) Option {
+	return func(o *options) {
+		if obs != nil {
+			o.clusterObserver = obs
+		}
 	}
 }
 
@@ -212,18 +227,22 @@ func NewClusterStateRegistry(cloudProvider cloudprovider.CloudProvider, logRecor
 		opt(&registryOpts)
 	}
 
-	obsOpts := []observer.Option{
-		observer.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker),
-	}
-	if nodeGroupConfigProcessor != nil {
-		obsOpts = append(obsOpts, observer.WithTimeoutConfig(nodeGroupConfigProcessor))
-	}
-	if registryOpts.config.MaxNodeStartupTime > 0 {
-		obsOpts = append(obsOpts, observer.WithDefaultMaxNodeStartupTime(registryOpts.config.MaxNodeStartupTime))
+	obs := registryOpts.clusterObserver
+	if obs == nil {
+		obsOpts := []observer.Option{
+			observer.WithAsyncNodeGroupStateChecker(registryOpts.asyncNodeGroupStateChecker),
+		}
+		if nodeGroupConfigProcessor != nil {
+			obsOpts = append(obsOpts, observer.WithTimeoutConfig(nodeGroupConfigProcessor))
+		}
+		if registryOpts.config.MaxNodeStartupTime > 0 {
+			obsOpts = append(obsOpts, observer.WithDefaultMaxNodeStartupTime(registryOpts.config.MaxNodeStartupTime))
+		}
+		obs = observer.New(cloudProvider, obsOpts...)
 	}
 
 	return &ClusterStateRegistry{
-		observer:                   observer.New(cloudProvider, obsOpts...),
+		observer:                   obs,
 		scaleUpRequests:            make(map[string]*ScaleUpRequest),
 		templateNodeInfoRegistry:   templateNodeInfoRegistry,
 		cloudProvider:              cloudProvider,

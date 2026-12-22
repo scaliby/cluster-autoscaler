@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/capacitybuffer/fakepods"
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -98,7 +99,9 @@ type StaticAutoscaler struct {
 	// AutoscalingContext consists of validated settings and options for this autoscaler
 	*ca_context.AutoscalingContext
 	// ClusterState for maintaining the state of cluster nodes.
-	clusterStateRegistry       *clusterstate.ClusterStateRegistry
+	clusterStateRegistry *clusterstate.ClusterStateRegistry
+	// Shared observer owned by StaticAutoscaler and injected into clusterStateRegistry.
+	clusterObserver            *observer.ClusterObserver
 	lastScaleUpTime            time.Time
 	lastScaleDownDeleteTime    time.Time
 	lastScaleDownFailTime      time.Time
@@ -180,9 +183,20 @@ func NewStaticAutoscaler(
 		OkTotalUnreadyCount:       opts.OkTotalUnreadyCount,
 		MaxNodeStartupTime:        opts.NodeGroupDefaults.MaxNodeStartupTime,
 	}
+	var observerOpts []observer.Option
+	if processors.AsyncNodeGroupStateChecker != nil {
+		observerOpts = append(observerOpts, observer.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker))
+	}
+	if processors.NodeGroupConfigProcessor != nil {
+		observerOpts = append(observerOpts, observer.WithTimeoutConfig(processors.NodeGroupConfigProcessor))
+	}
+	if clusterStateConfig.MaxNodeStartupTime > 0 {
+		observerOpts = append(observerOpts, observer.WithDefaultMaxNodeStartupTime(clusterStateConfig.MaxNodeStartupTime))
+	}
+	clusterObserver := observer.New(cloudProvider, observerOpts...)
 	// Register the scale up failures registry before CSR so that it is updated before the node group is sent to the backoff.
 	processors.ScaleStateNotifier.Register(scaleUpFailuresRegistry)
-	clusterStateRegistry := clusterstate.NewNotifiedClusterStateRegistry(cloudProvider, autoscalingKubeClients.LogRecorder, backoff, processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry), clusterstate.WithConfig(clusterStateConfig), clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker), clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
+	clusterStateRegistry := clusterstate.NewNotifiedClusterStateRegistry(cloudProvider, autoscalingKubeClients.LogRecorder, backoff, processors.NodeGroupConfigProcessor, templateNodeInfoRegistry, clusterstate.WithClusterObserver(clusterObserver), clusterstate.WithScaleUpFailuresRegistry(scaleUpFailuresRegistry), clusterstate.WithConfig(clusterStateConfig), clusterstate.WithAsyncNodeGroupStateChecker(processors.AsyncNodeGroupStateChecker), clusterstate.WithScaleStateNotifier(processors.ScaleStateNotifier))
 	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
 
 	autoscalingCtx := ca_context.NewAutoscalingContext(
@@ -242,6 +256,7 @@ func NewStaticAutoscaler(
 		loopStartNotifier:          loopstart.NewObserversList(loopStartObservers),
 		processorCallbacks:         processorCallbacks,
 		clusterStateRegistry:       clusterStateRegistry,
+		clusterObserver:            clusterObserver,
 		taintConfig:                taintConfig,
 		capacityBufferPodsRegistry: capacityBufferPodsRegistry,
 	}
@@ -259,7 +274,12 @@ func (a *StaticAutoscaler) LastScaleDownDeleteTime() time.Time {
 
 // Start starts components running in background.
 func (a *StaticAutoscaler) Start() error {
-	a.clusterStateRegistry.Start()
+	if a.clusterObserver != nil {
+		a.clusterObserver.Start()
+	}
+	if a.clusterStateRegistry != nil {
+		a.clusterStateRegistry.Start()
+	}
 	return nil
 }
 
@@ -509,7 +529,12 @@ func (a *StaticAutoscaler) reconcileCluster(ctx context.Context, currentTime tim
 
 	// Check if there are any nodes that failed to register in Kubernetes
 	// master.
-	unregisteredNodes := a.clusterStateRegistry.GetUnregisteredNodes()
+	var unregisteredNodes []clusterstate.UnregisteredNode
+	if a.clusterObserver != nil {
+		unregisteredNodes = a.clusterObserver.Latest().UnregisteredNodesList()
+	} else {
+		unregisteredNodes = a.clusterStateRegistry.GetUnregisteredNodes()
+	}
 	if len(unregisteredNodes) > 0 {
 		logger.V(1).Info("unregistered nodes present", "unregisteredNodesCount", len(unregisteredNodes))
 		removedAny, err := a.removeOldUnregisteredNodes(ctx, unregisteredNodes,
@@ -1046,6 +1071,10 @@ func (a *StaticAutoscaler) addUpcomingNodesToClusterSnapshot(
 	}
 
 	nodeGroups := a.nodeGroupsById(ctx)
+	var obs *observer.Observation
+	if a.clusterObserver != nil {
+		obs = a.clusterObserver.Latest()
+	}
 	upcomingNodeGroups := make(map[string]int)
 	upcomingNodesFromUpcomingNodeGroups := 0
 	var newNodes []*apiv1.Node
@@ -1057,13 +1086,17 @@ func (a *StaticAutoscaler) addUpcomingNodesToClusterSnapshot(
 			}
 			newNodes = append(newNodes, upcomingNodeInfo.Node())
 		}
+		var isUpcoming bool
 		if nodeGroup := nodeGroups[nodeGroupName]; nodeGroup != nil {
-			if a.processors.AsyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
-				upcomingNodesFromUpcomingNodeGroups += len(upcomingNodeInfos)
-				upcomingNodeGroups[nodeGroup.Id()] += len(upcomingNodeInfos)
-			}
+			isUpcoming = a.processors.AsyncNodeGroupStateChecker.IsUpcoming(nodeGroup)
+		} else if obs != nil && obs.UpcomingNodeGroupIDs.Has(nodeGroupName) {
+			isUpcoming = true
 		} else {
 			logger.V(1).Info("Upcoming node group no longer present in cloud provider node groups", "nodeGroup", nodeGroupName, "upcomingNodes", len(upcomingNodeInfos))
+		}
+		if isUpcoming {
+			upcomingNodesFromUpcomingNodeGroups += len(upcomingNodeInfos)
+			upcomingNodeGroups[nodeGroupName] += len(upcomingNodeInfos)
 		}
 	}
 	if len(upcomingNodeGroups) > 0 {
@@ -1225,7 +1258,11 @@ func (a *StaticAutoscaler) removeOldUnregisteredNodes(ctx context.Context, allUn
 		} else {
 			err = nodeGroup.DeleteNodes(ctx, nodesToDelete)
 		}
-		csr.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		if a.clusterObserver != nil {
+			a.clusterObserver.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		} else {
+			csr.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+		}
 		// Removing the nodes decreased the node group target size, which could make an active scale-up request look
 		// fulfilled before it times out, so the removal has to be registered as a failed scale-up.
 		csr.RegisterRemovedUnregisteredNodes(ctx, nodeGroup, len(nodesToDelete), currentTime)
@@ -1292,7 +1329,12 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 	// TODO[lukaszos] Consider adding logic to not retry delete every loop iteration
 	logger := klog.FromContext(ctx)
 	nodeGroups := a.nodeGroupsById(ctx)
-	nodesToDeleteByNodeGroupId := a.clusterStateRegistry.GetCreatedNodesWithErrors()
+	var nodesToDeleteByNodeGroupId map[string][]*apiv1.Node
+	if a.clusterObserver != nil {
+		nodesToDeleteByNodeGroupId = a.clusterObserver.Latest().CreatedNodesWithErrors()
+	} else {
+		nodesToDeleteByNodeGroupId = a.clusterStateRegistry.GetCreatedNodesWithErrors()
+	}
 
 	deletedAny := false
 
@@ -1319,7 +1361,11 @@ func (a *StaticAutoscaler) deleteCreatedNodesWithErrors(ctx context.Context) {
 			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionFailed)
 		} else if len(nodesToDelete) > 0 {
 			deletedAny = true
-			a.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+			if a.clusterObserver != nil {
+				a.clusterObserver.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+			} else {
+				a.clusterStateRegistry.InvalidateNodeInstancesCacheEntry(ctx, nodeGroup)
+			}
 			metrics.RegisterNodesDeleted(len(nodesToDelete), metrics.NodeDeletionReasonCreateErrors, metrics.NodeDeletionSucceeded)
 		}
 	}
@@ -1411,20 +1457,30 @@ func (a *StaticAutoscaler) filterOutYoungPods(ctx context.Context, allUnschedula
 
 // ExitCleanUp performs all necessary clean-ups when the autoscaler's exiting.
 func (a *StaticAutoscaler) ExitCleanUp() {
-	a.processors.CleanUp()
-	a.DebuggingSnapshotter.Cleanup()
-
-	if !a.WriteStatusConfigMap {
-		return
+	if a.processors != nil {
+		a.processors.CleanUp()
 	}
-	// DeleteStatusConfigMap logs a failed delete.
-	_ = utils.DeleteStatusConfigMap(a.ClientSet, a.ConfigNamespace, a.StatusConfigMapName)
-
-	if err := a.CloudProvider.Cleanup(context.TODO()); err != nil {
-		klog.ErrorS(err, "Failed to clean up the cloud provider")
+	if a.DebuggingSnapshotter != nil {
+		a.DebuggingSnapshotter.Cleanup()
 	}
 
-	a.clusterStateRegistry.Stop()
+	if a.WriteStatusConfigMap {
+		// DeleteStatusConfigMap logs a failed delete.
+		_ = utils.DeleteStatusConfigMap(a.ClientSet, a.ConfigNamespace, a.StatusConfigMapName)
+	}
+
+	if a.CloudProvider != nil {
+		if err := a.CloudProvider.Cleanup(context.TODO()); err != nil {
+			klog.ErrorS(err, "Failed to clean up the cloud provider")
+		}
+	}
+
+	if a.clusterObserver != nil {
+		a.clusterObserver.Stop()
+	}
+	if a.clusterStateRegistry != nil {
+		a.clusterStateRegistry.Stop()
+	}
 }
 
 func (a *StaticAutoscaler) obtainNodeLists(ctx context.Context, draSnapshot *drasnapshot.Snapshot, csiSnapshot *csisnapshot.Snapshot) ([]*apiv1.Node, []*apiv1.Node, caerrors.AutoscalerError) {

@@ -3733,3 +3733,38 @@ func TestDeletedNodeGroupCleanupAndInterleavedUpdateRecalculate(t *testing.T) {
 		assert.Contains(t, csr.latestObservation().Instances, "ng-fail")
 	})
 }
+
+func TestWithClusterObserver(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	n1 := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	provider.AddNodeGroup("ng1", 0, 10, 1)
+	provider.AddNode("ng1", n1)
+
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	sharedObs := observer.New(provider, observer.WithTimeoutConfig(cfgProc))
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+
+	csr := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{}, WithClusterObserver(sharedObs), WithClusterObserver(nil))
+	assert.Same(t, sharedObs, csr.observer)
+	assert.Nil(t, sharedObs.Latest())
+
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+	assert.NotNil(t, sharedObs.Latest())
+	assert.Same(t, sharedObs.Latest(), csr.latestObservation())
+	assert.Equal(t, []string{"ng1-1"}, sharedObs.Latest().TotalReadiness.Ready)
+
+	// Lifecycle calls delegate cleanly to the shared observer and are idempotent.
+	csr.Start()
+	sharedObs.Start()
+	sharedObs.Stop()
+	csr.Stop()
+
+	// Passing nil falls back to constructing a private observer.
+	csrDefault := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{}, WithClusterObserver(nil))
+	assert.NotNil(t, csrDefault.observer)
+	assert.NotSame(t, sharedObs, csrDefault.observer)
+}

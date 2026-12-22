@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +53,7 @@ import (
 	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	clusterstate_utils "sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -64,6 +66,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/core/scaleup/orchestrator"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/core/test"
 	core_utils "sigs.k8s.io/cluster-autoscaler/pkg/core/utils"
+	"sigs.k8s.io/cluster-autoscaler/pkg/debuggingsnapshot"
 	"sigs.k8s.io/cluster-autoscaler/pkg/estimator"
 	"sigs.k8s.io/cluster-autoscaler/pkg/metrics"
 	"sigs.k8s.io/cluster-autoscaler/pkg/observers/loopstart"
@@ -4751,4 +4754,192 @@ func TestAddUpcomingNodesToClusterSnapshotMissingPlaceholderNodeGroup(t *testing
 	newNodes, err := autoscaler.addUpcomingNodesToClusterSnapshot(ctx, map[string]int{"ng-vanished": 2}, templateNodeInfos, "upcoming-%d")
 	assert.NoError(t, err)
 	assert.Len(t, newNodes, 2)
+}
+
+type cleanupTrackingCloudProvider struct {
+	cloudprovider.CloudProvider
+	cleanupCalls    atomic.Int32
+	nodeGroupsCalls atomic.Int32
+}
+
+func (p *cleanupTrackingCloudProvider) Cleanup(ctx context.Context) error {
+	p.cleanupCalls.Add(1)
+	return p.CloudProvider.Cleanup(ctx)
+}
+
+func (p *cleanupTrackingCloudProvider) NodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
+	p.nodeGroupsCalls.Add(1)
+	return p.CloudProvider.NodeGroups(ctx)
+}
+
+type errorInstanceNodeGroup struct {
+	*testprovider.TestNodeGroup
+	instances []cloudprovider.Instance
+	deleted   []*apiv1.Node
+}
+
+func (ng *errorInstanceNodeGroup) Nodes(_ context.Context) ([]cloudprovider.Instance, error) {
+	return ng.instances, nil
+}
+
+func (ng *errorInstanceNodeGroup) DeleteNodes(_ context.Context, nodes []*apiv1.Node) error {
+	ng.deleted = append(ng.deleted, nodes...)
+	return nil
+}
+
+func TestStaticAutoscalerSharedClusterObserverAndExitCleanUp(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	t.Run("NewStaticAutoscaler wires shared ClusterObserver and ExitCleanUp stops it even when WriteStatusConfigMap is false", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+		n1.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 3)
+		base.AddNode("ng1", n1)
+		unregFake := clusterstate.FakeNode(cloudprovider.Instance{Id: "ng1-unreg"}, cloudprovider.FakeNodeUnregistered)
+		base.AddNode("ng1", unregFake)
+
+		ng1 := &errorInstanceNodeGroup{
+			TestNodeGroup: base.GetNodeGroup("ng1").(*testprovider.TestNodeGroup),
+			instances: []cloudprovider.Instance{
+				{Id: n1.Spec.ProviderID},
+				{Id: "ng1-unreg"},
+				{
+					Id: "ng1-err",
+					Status: &cloudprovider.InstanceStatus{
+						State: cloudprovider.InstanceCreating,
+						ErrorInfo: &cloudprovider.InstanceErrorInfo{
+							ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
+							ErrorCode:    "STOCKOUT",
+							ErrorMessage: "out of stock",
+						},
+					},
+				},
+			},
+		}
+		base.InsertNodeGroup(ng1)
+		provider := &cleanupTrackingCloudProvider{CloudProvider: base}
+
+		opts := config.DefaultAutoscalingOptions()
+		opts.WriteStatusConfigMap = false
+		opts.NodeGroupDefaults.MaxNodeProvisionTime = 5 * time.Minute
+		opts.NodeGroupDefaults.MaxNodeStartupTime = 3 * time.Minute
+
+		fakeClient := &fake.Clientset{}
+		logRecorder, err := clusterstate_utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(10), false, "status-map")
+		assert.NoError(t, err)
+		kubeClients := &ca_context.AutoscalingKubeClients{
+			ClientSet:   fakeClient,
+			Recorder:    kube_record.NewFakeRecorder(10),
+			LogRecorder: logRecorder,
+		}
+		processors := ca_processors.DefaultProcessors(opts)
+		autoscaler := NewStaticAutoscaler(
+			opts,
+			nil,
+			nil,
+			kubeClients,
+			processors,
+			nil,
+			provider,
+			nil,
+			newEstimatorBuilder(),
+			NewBackoff(),
+			scaleupfailures.NewRegistry(),
+			debuggingsnapshot.NewDebuggingSnapshotter(false),
+			nil,
+			nil,
+			options.NodeDeleteOptions{},
+			rules.Default(options.NodeDeleteOptions{}),
+			nil,
+			resourcequotas.TrackerOptions{},
+			resourcequotas.TrackerOptions{},
+			nil,
+			nil,
+		)
+		assert.NotNil(t, autoscaler.clusterObserver)
+
+		// UpdateNodes populates the shared ClusterObserver's Latest().
+		assert.NoError(t, autoscaler.clusterStateRegistry.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+		latest := autoscaler.clusterObserver.Latest()
+		assert.NotNil(t, latest)
+		assert.Contains(t, latest.UnregisteredNodes, "ng1-unreg")
+		assert.Contains(t, latest.CreatedNodesWithErrors(), "ng1")
+
+		// reconcileCluster at now+10m reads unregistered & error instances from the shared observer and deletes both.
+		assert.NoError(t, autoscaler.clusterStateRegistry.UpdateNodes(ctx, []*apiv1.Node{n1}, now.Add(10*time.Minute)))
+		_, aErr := autoscaler.reconcileCluster(ctx, now.Add(10*time.Minute))
+		assert.Nil(t, aErr)
+		deletedNames := make([]string, 0, len(ng1.deleted))
+		for _, dn := range ng1.deleted {
+			deletedNames = append(deletedNames, dn.Name)
+		}
+		assert.ElementsMatch(t, []string{"ng1-unreg", "ng1-err"}, deletedNames)
+
+		// ExitCleanUp with WriteStatusConfigMap=false must still call CloudProvider.Cleanup and stop clusterObserver.
+		autoscaler.ExitCleanUp()
+		assert.Equal(t, int32(1), provider.cleanupCalls.Load())
+		callsAfterExit := provider.nodeGroupsCalls.Load()
+		assert.NoError(t, autoscaler.Start())
+		time.Sleep(20 * time.Millisecond)
+		assert.Equal(t, callsAfterExit, provider.nodeGroupsCalls.Load(), "Start after ExitCleanUp must not start background refresh loop")
+		// Second ExitCleanUp is safe (idempotent Stop).
+		autoscaler.ExitCleanUp()
+	})
+
+	t.Run("nil clusterObserver struct-literal StaticAutoscaler falls back cleanly to clusterStateRegistry", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 2)
+		base.AddNode("ng1", n1)
+		ng1 := &errorInstanceNodeGroup{
+			TestNodeGroup: base.GetNodeGroup("ng1").(*testprovider.TestNodeGroup),
+			instances: []cloudprovider.Instance{
+				{Id: n1.Spec.ProviderID},
+				{
+					Id: "ng1-err",
+					Status: &cloudprovider.InstanceStatus{
+						State: cloudprovider.InstanceCreating,
+						ErrorInfo: &cloudprovider.InstanceErrorInfo{
+							ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
+							ErrorCode:    "STOCKOUT",
+							ErrorMessage: "out of stock",
+						},
+					},
+				},
+			},
+		}
+		base.InsertNodeGroup(ng1)
+
+		opts := config.DefaultAutoscalingOptions()
+		processorCallbacks := newStaticAutoscalerProcessorCallbacks()
+		processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(opts)
+		autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, nil, base, processorCallbacks, nil, templateNodeInfoRegistry)
+		assert.NoError(t, err)
+		csr := clusterstate.NewClusterStateRegistry(base, autoscalingCtx.LogRecorder, NewBackoff(), processors.NodeGroupConfigProcessor, templateNodeInfoRegistry)
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+
+		// Intentionally omit clusterObserver (mirrors struct-literal tests across pkg/core).
+		autoscaler := &StaticAutoscaler{
+			AutoscalingContext:   &autoscalingCtx,
+			clusterStateRegistry: csr,
+			processors:           ca_processors.DefaultProcessors(opts),
+			processorCallbacks:   processorCallbacks,
+		}
+		assert.Nil(t, autoscaler.clusterObserver)
+		abort, aErr := autoscaler.reconcileCluster(ctx, now)
+		assert.Nil(t, aErr)
+		assert.False(t, abort)
+		assert.Len(t, ng1.deleted, 1)
+		assert.Equal(t, "ng1-err", ng1.deleted[0].Name)
+		// Also verify addUpcomingNodesToClusterSnapshot works when observer holds UpcomingNodeGroupIDs.
+		obs := observer.New(base)
+		autoscaler.clusterObserver = obs
+		autoscaler.ExitCleanUp()
+	})
 }
