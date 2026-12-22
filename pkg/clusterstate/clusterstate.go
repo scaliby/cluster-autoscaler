@@ -479,14 +479,34 @@ func (csr *ClusterStateRegistry) updateClusterStateRegistry(ctx context.Context,
 	cloudProviderNodeInstances map[string][]cloudprovider.Instance, currentTime time.Time, targetSizes map[string]int) []failedScaleUp {
 	cloudProviderNodesRemoved := csr.getCloudProviderDeletedNodes(ctx, nodes)
 	notRegistered := getNotRegisteredNodes(nodes, cloudProviderNodeInstances, currentTime)
-	// Clean up stale backoff info and snapshot running node groups outside csr.Lock().
+	// Clean up stale backoff info and snapshot node groups outside csr.Lock().
 	csr.backoff.RemoveStaleBackoffData(currentTime)
-	runningNodeGroups := csr.getRunningNodeGroups(ctx)
+	allNodeGroups := csr.cloudProvider.NodeGroups(ctx)
+	allGroupIDs := sets.New[string]()
+	runningNodeGroups := make([]cloudprovider.NodeGroup, 0, len(allNodeGroups))
+	for _, nodeGroup := range allNodeGroups {
+		allGroupIDs.Insert(nodeGroup.Id())
+		if !csr.asyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
+			runningNodeGroups = append(runningNodeGroups, nodeGroup)
+		}
+	}
 
 	csr.Lock()
 	defer csr.Unlock()
 	csr.nodes = nodes
-	csr.previousCloudProviderNodeInstances = csr.cloudProviderNodeInstances
+	// Rotate previousCloudProviderNodeInstances only for inspected groups while pruning deleted groups.
+	nextPrevious := make(map[string][]cloudprovider.Instance, len(csr.cloudProviderNodeInstances))
+	for id, insts := range csr.cloudProviderNodeInstances {
+		if allGroupIDs.Has(id) {
+			nextPrevious[id] = insts
+		}
+	}
+	for id, insts := range csr.previousCloudProviderNodeInstances {
+		if _, updated := nextPrevious[id]; !updated && allGroupIDs.Has(id) {
+			nextPrevious[id] = insts
+		}
+	}
+	csr.previousCloudProviderNodeInstances = nextPrevious
 	csr.cloudProviderNodeInstances = cloudProviderNodeInstances
 
 	csr.updateUnregisteredNodes(notRegistered)
@@ -1316,14 +1336,15 @@ func (csr *ClusterStateRegistry) getRunningNodeGroups(ctx context.Context) []clo
 }
 
 // getCloudProviderNodeInstances returns map keyed on node group id where value is list of node instances
-// as returned by NodeGroup.Nodes().
+// as returned by NodeGroup.Nodes() for running node groups.
 func (csr *ClusterStateRegistry) getCloudProviderNodeInstances(ctx context.Context) (map[string][]cloudprovider.Instance, error) {
-	for _, nodeGroup := range csr.getRunningNodeGroups(ctx) {
+	runningNodeGroups := csr.getRunningNodeGroups(ctx)
+	for _, nodeGroup := range runningNodeGroups {
 		if csr.IsNodeGroupScalingUp(ctx, nodeGroup.Id()) {
 			csr.cloudProviderNodeInstancesCache.InvalidateCacheEntry(ctx, nodeGroup)
 		}
 	}
-	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstances(ctx)
+	return csr.cloudProviderNodeInstancesCache.GetCloudProviderNodeInstancesForGroups(ctx, runningNodeGroups)
 }
 
 // Calculates which of the existing cloud provider nodes are not yet registered in Kubernetes.
