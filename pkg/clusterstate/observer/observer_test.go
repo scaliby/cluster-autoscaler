@@ -26,12 +26,17 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apiv1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	mockprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/mocks"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
+	"sigs.k8s.io/cluster-autoscaler/pkg/config"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupconfig"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroups/asyncnodegroups"
+	"sigs.k8s.io/cluster-autoscaler/pkg/utils/taints"
 	. "sigs.k8s.io/cluster-autoscaler/pkg/utils/test"
 )
 
@@ -44,7 +49,9 @@ func failingTargetSizeNodeGroup(id string, targetSizeErr error) *mockprovider.No
 
 type hookCloudProvider struct {
 	cloudprovider.CloudProvider
-	onNodeGroups func()
+	onNodeGroups       func()
+	onNodeGroupForNode func(*apiv1.Node)
+	hasInstanceFn      func(*apiv1.Node) (bool, error)
 }
 
 func (p *hookCloudProvider) NodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
@@ -52,6 +59,54 @@ func (p *hookCloudProvider) NodeGroups(ctx context.Context) []cloudprovider.Node
 		p.onNodeGroups()
 	}
 	return p.CloudProvider.NodeGroups(ctx)
+}
+
+func (p *hookCloudProvider) NodeGroupForNode(ctx context.Context, node *apiv1.Node) (cloudprovider.NodeGroup, error) {
+	if p.onNodeGroupForNode != nil {
+		p.onNodeGroupForNode(node)
+	}
+	return p.CloudProvider.NodeGroupForNode(ctx, node)
+}
+
+func (p *hookCloudProvider) HasInstance(ctx context.Context, node *apiv1.Node) (bool, error) {
+	if p.hasInstanceFn != nil {
+		return p.hasInstanceFn(node)
+	}
+	return p.CloudProvider.HasInstance(ctx, node)
+}
+
+type stubTimeoutConfig struct {
+	startupByNG   map[string]time.Duration
+	startupErr    map[string]error
+	provisionByNG map[string]time.Duration
+	provisionErr  map[string]error
+}
+
+func (s *stubTimeoutConfig) GetMaxNodeStartupTime(_ context.Context, ng cloudprovider.NodeGroup) (time.Duration, error) {
+	if err, ok := s.startupErr[ng.Id()]; ok {
+		return 0, err
+	}
+	return s.startupByNG[ng.Id()], nil
+}
+
+func (s *stubTimeoutConfig) GetMaxNodeProvisionTime(_ context.Context, ng cloudprovider.NodeGroup) (time.Duration, error) {
+	if err, ok := s.provisionErr[ng.Id()]; ok {
+		return 0, err
+	}
+	return s.provisionByNG[ng.Id()], nil
+}
+
+type mutableInstancesNodeGroup struct {
+	*testprovider.TestNodeGroup
+	instances []cloudprovider.Instance
+	nodesErr  error
+}
+
+func (ng *mutableInstancesNodeGroup) Nodes(_ context.Context) ([]cloudprovider.Instance, error) {
+	if ng.nodesErr != nil {
+		return nil, ng.nodesErr
+	}
+	return ng.instances, nil
 }
 
 func TestRefreshTargetSizes(t *testing.T) {
@@ -308,5 +363,281 @@ func TestLifecycleAndCacheDelegation(t *testing.T) {
 		require.NoError(t, err)
 		assert.Len(t, instances["ng1"], 2)
 		assert.Len(t, instances["ng2"], 1)
+	})
+}
+
+func TestObserve(t *testing.T) {
+	ctx := t.Context()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	t.Run("nil observer or nil cloud provider returns error", func(t *testing.T) {
+		var nilObs *ClusterObserver
+		obs, err := nilObs.Observe(ctx, nil, now)
+		assert.Error(t, err)
+		assert.Nil(t, obs)
+
+		noCP := New(nil)
+		obs, err = noCP.Observe(ctx, nil, now)
+		assert.Error(t, err)
+		assert.Nil(t, obs)
+	})
+
+	t.Run("full observation captures counts, readiness, deleted/unregistered history, and deep-clones instances", func(t *testing.T) {
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng-auto", 0, 10, 2)
+		base.AddAutoprovisionedNodeGroup("ng-nap", 0, 10, 1, "m1")
+		base.AddUpcomingNodeGroup("ng-upcoming", 0, 10, 3)
+
+		sharedErrInfo := &cloudprovider.InstanceErrorInfo{
+			ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
+			ErrorCode:    "STOCKOUT",
+			ErrorMessage: "initial message",
+		}
+		sharedStatus := &cloudprovider.InstanceStatus{
+			State:     cloudprovider.InstanceCreating,
+			ErrorInfo: sharedErrInfo,
+		}
+		readyNode := BuildTestNode("ng-auto-1", 1000, 1000)
+		SetNodeReadyState(readyNode, true, now.Add(-time.Hour))
+		readyNode.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+
+		// Explicit MaxNodeStartupTime == 0 on ng-auto makes a fresh unready node Unready (not NotStarted).
+		unreadyZeroStartup := BuildTestNode("ng-auto-2", 1000, 1000)
+		SetNodeReadyState(unreadyZeroStartup, false, now.Add(-5*time.Second))
+		unreadyZeroStartup.CreationTimestamp = metav1.NewTime(now.Add(-5 * time.Second))
+
+		// Deleted via HasInstance == false.
+		deletedByProvider := BuildTestNode("ng-nap-del", 1000, 1000)
+		SetNodeReadyState(deletedByProvider, true, now.Add(-time.Hour))
+		deletedByProvider.CreationTimestamp = metav1.NewTime(now.Add(-time.Hour))
+
+		// Deleted via ErrNotImplemented + ToBeDeleted taint fallback.
+		deletedByTaint := BuildTestNode("taint-del", 1000, 1000)
+		SetNodeReadyState(deletedByTaint, true, now.Add(-time.Hour))
+		deletedByTaint.Spec.Taints = []apiv1.Taint{{Key: taints.ToBeDeletedTaint, Effect: apiv1.TaintEffectNoSchedule}}
+
+		// Non-ErrNotImplemented error falls back to ToBeDeleted check (no taint -> not deleted, unmanaged -> NotStarted).
+		unmanagedNotStarted := BuildTestNode("unmanaged-1", 1000, 1000)
+		SetNodeReadyState(unmanagedNotStarted, false, now.Add(-time.Minute))
+		unmanagedNotStarted.CreationTimestamp = metav1.NewTime(now.Add(-time.Minute))
+
+		base.AddNode("ng-auto", readyNode)
+		base.AddNode("ng-auto", unreadyZeroStartup)
+		base.AddNode("ng-nap", deletedByProvider)
+
+		ngAuto := &mutableInstancesNodeGroup{
+			TestNodeGroup: base.GetNodeGroup("ng-auto").(*testprovider.TestNodeGroup),
+			instances: []cloudprovider.Instance{
+				{Id: readyNode.Spec.ProviderID},
+				{Id: unreadyZeroStartup.Spec.ProviderID},
+				{Id: "unreg-1"},
+				{Id: "err-1", Status: sharedStatus},
+			},
+		}
+		base.InsertNodeGroup(ngAuto)
+		// Map fake node unreg-1 to ng-auto via AddNode? No: AddNode adds to provider's node-to-group map.
+		base.AddNode("ng-auto", FakeNode(cloudprovider.Instance{Id: "unreg-1"}, cloudprovider.FakeNodeUnregistered))
+
+		provider := &hookCloudProvider{
+			CloudProvider: base,
+			hasInstanceFn: func(n *apiv1.Node) (bool, error) {
+				switch n.Name {
+				case "ng-nap-del":
+					return false, nil
+				case "taint-del":
+					return false, cloudprovider.ErrNotImplemented
+				case "unmanaged-1":
+					return false, errors.New("transient rpc error")
+				default:
+					return true, nil
+				}
+			},
+		}
+
+		timeouts := &stubTimeoutConfig{
+			startupByNG:   map[string]time.Duration{"ng-auto": 0, "ng-nap": 10 * time.Minute},
+			provisionByNG: map[string]time.Duration{"ng-auto": 5 * time.Minute},
+		}
+		o := New(
+			provider,
+			WithAsyncNodeGroupStateChecker(&asyncnodegroups.MockAsyncNodeGroupStateChecker{
+				IsUpcomingNodeGroup: map[string]bool{"ng-upcoming": true},
+			}),
+			WithTimeoutConfig(timeouts),
+			WithDefaultMaxNodeStartupTime(10*time.Minute),
+		)
+
+		nodes := []*apiv1.Node{nil, readyNode, unreadyZeroStartup, deletedByProvider, deletedByTaint, unmanagedNotStarted}
+		obs1, err := o.Observe(ctx, nodes, now, nil, WithInvalidateCacheForNodeGroups(sets.New("ng-auto")))
+		require.NoError(t, err)
+		assert.Same(t, obs1, o.Latest())
+		assert.Equal(t, 1, obs1.AutoscaledNodeGroupsCount)
+		assert.Equal(t, 1, obs1.AutoprovisionedNodeGroupsCount)
+		assert.Equal(t, sets.New("ng-upcoming"), obs1.UpcomingNodeGroupIDs)
+		assert.Equal(t, map[string]int{"ng-auto": 2, "ng-nap": 1}, obs1.RunningTargetSizes)
+		assert.Equal(t, map[string]int{"ng-auto": 2, "ng-nap": 1, "ng-upcoming": 3}, obs1.TargetSizes)
+		assert.Equal(t, sets.New("ng-nap-del", "taint-del"), obs1.DeletedNodes)
+		assert.Equal(t, []string{"ng-auto-2"}, obs1.PerNodeGroupReadiness["ng-auto"].Unready)
+		assert.Equal(t, []string{"unreg-1"}, obs1.PerNodeGroupReadiness["ng-auto"].Unregistered)
+		assert.Equal(t, []string{"unmanaged-1"}, obs1.TotalReadiness.NotStarted)
+
+		// Mutating provider's InstanceStatus/ErrorInfo and UnregisteredNodesList output must not corrupt obs1.
+		sharedStatus.State = cloudprovider.InstanceDeleting
+		sharedErrInfo.ErrorMessage = "mutated"
+		unregList := obs1.UnregisteredNodesList()
+		require.Len(t, unregList, 1)
+		unregList[0].Node.Name = "corrupted"
+		assert.Equal(t, "unreg-1", obs1.UnregisteredNodes["unreg-1"].Node.Name)
+		assert.Equal(t, cloudprovider.InstanceCreating, obs1.Instances["ng-auto"][3].Status.State)
+		assert.Equal(t, "initial message", obs1.Instances["ng-auto"][3].Status.ErrorInfo.ErrorMessage)
+
+		// Loop 2: unreg-1 remains unregistered past 5m provision timeout -> preserved first-seen timestamp makes it LongUnregistered.
+		obs2, err := o.Observe(ctx, nodes, now.Add(6*time.Minute))
+		require.NoError(t, err)
+		assert.Equal(t, now, obs2.UnregisteredNodes["unreg-1"].UnregisteredSince)
+		assert.Equal(t, []string{"unreg-1"}, obs2.PerNodeGroupReadiness["ng-auto"].LongUnregistered)
+		assert.NotEmpty(t, obs2.PreviousInstances["ng-auto"])
+
+		// Loop 3: unreg-1 disappears; Loop 4: unreg-1 reappears -> timestamp resets to Loop 4 time.
+		ngAuto.instances = []cloudprovider.Instance{{Id: readyNode.Spec.ProviderID}, {Id: unreadyZeroStartup.Spec.ProviderID}}
+		_, err = o.Observe(ctx, nodes, now.Add(7*time.Minute), WithInvalidateCacheForNodeGroups(sets.New("ng-auto")))
+		require.NoError(t, err)
+		assert.Empty(t, o.Latest().UnregisteredNodes)
+
+		ngAuto.instances = append(ngAuto.instances, cloudprovider.Instance{Id: "unreg-1"})
+		reappearTime := now.Add(8 * time.Minute)
+		obs4, err := o.Observe(ctx, nodes, reappearTime, WithInvalidateCacheForNodeGroups(sets.New("ng-auto")))
+		require.NoError(t, err)
+		assert.Equal(t, reappearTime, obs4.UnregisteredNodes["unreg-1"].UnregisteredSince)
+		assert.Equal(t, []string{"unreg-1"}, obs4.PerNodeGroupReadiness["ng-auto"].Unregistered)
+	})
+
+	t.Run("nil TimeoutConfig short-circuits unregistered node lookups and uses default startup time", func(t *testing.T) {
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 2)
+		regNode := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(regNode, false, now.Add(-5*time.Minute))
+		regNode.CreationTimestamp = metav1.NewTime(now.Add(-5 * time.Minute))
+		base.AddNode("ng1", regNode)
+		base.AddNode("ng1", BuildTestNode("ng1-unreg", 1000, 1000))
+
+		var ngForNodeCalls []string
+		provider := &hookCloudProvider{
+			CloudProvider: base,
+			onNodeGroupForNode: func(n *apiv1.Node) {
+				ngForNodeCalls = append(ngForNodeCalls, n.Name)
+			},
+		}
+
+		o := New(provider, WithTimeoutConfig(nil), WithDefaultMaxNodeStartupTime(10*time.Minute))
+		obs, err := o.Observe(ctx, []*apiv1.Node{regNode}, now)
+		require.NoError(t, err)
+		// Only the registered node triggered NodeGroupForNode; unregistered node was short-circuited.
+		assert.Equal(t, []string{"ng1-1"}, ngForNodeCalls)
+		assert.Equal(t, []string{"ng1-1"}, obs.PerNodeGroupReadiness["ng1"].NotStarted)
+		assert.Contains(t, obs.UnregisteredNodes, "ng1-unreg")
+		assert.Empty(t, obs.TotalReadiness.Unregistered)
+		assert.Empty(t, obs.TotalReadiness.LongUnregistered)
+	})
+
+	t.Run("RPC failures preserve Latest, unregisteredSince, and lastInstances; partial TargetSize failure continues", func(t *testing.T) {
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 1)
+		ng1 := &mutableInstancesNodeGroup{
+			TestNodeGroup: base.GetNodeGroup("ng1").(*testprovider.TestNodeGroup),
+			instances:     []cloudprovider.Instance{{Id: "unreg-keep"}},
+		}
+		base.InsertNodeGroup(ng1)
+		base.AddNode("ng1", FakeNode(cloudprovider.Instance{Id: "unreg-keep"}, cloudprovider.FakeNodeUnregistered))
+
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 5 * time.Minute})
+		o := New(base, WithTimeoutConfig(cfgProc))
+
+		obsInitial, err := o.Observe(ctx, nil, now)
+		require.NoError(t, err)
+		assert.Same(t, obsInitial, o.Latest())
+
+		// Partial TargetSize failure (ng1 succeeds, broken fails) continues and publishes.
+		brokenNG := failingTargetSizeNodeGroup("broken", errors.New("boom"))
+		brokenNG.On("Autoprovisioned").Return(false)
+		brokenNG.On("Nodes").Return([]cloudprovider.Instance{}, nil)
+		base.InsertNodeGroup(brokenNG)
+
+		obsPartial, err := o.Observe(ctx, nil, now.Add(time.Minute))
+		require.NoError(t, err)
+		assert.Same(t, obsPartial, o.Latest())
+		assert.Equal(t, map[string]int{"ng1": 1}, obsPartial.TargetSizes)
+		assert.Len(t, obsPartial.RunningNodeGroups, 2)
+
+		// Instance fetch error leaves Latest(), unregisteredSince, and lastInstances intact.
+		ng1.nodesErr = errors.New("instances rpc failed")
+		o.InvalidateNodeInstancesCacheEntry(ctx, ng1)
+		obsInstErr, err := o.Observe(ctx, nil, now.Add(2*time.Minute))
+		require.Error(t, err)
+		assert.NotNil(t, obsInstErr)
+		assert.Same(t, obsPartial, o.Latest())
+
+		// Total TargetSize failure leaves Latest(), unregisteredSince, and lastInstances intact.
+		ng1.nodesErr = nil
+		base.DeleteNodeGroup("ng1")
+		obsTotalErr, err := o.Observe(ctx, nil, now.Add(3*time.Minute))
+		require.Error(t, err)
+		assert.NotNil(t, obsTotalErr)
+		assert.Same(t, obsPartial, o.Latest())
+
+		// Restore ng1 and verify original unregisteredSince from t=now was preserved across both failures.
+		base.DeleteNodeGroup("broken")
+		base.InsertNodeGroup(ng1)
+		obsRecovered, err := o.Observe(ctx, nil, now.Add(6*time.Minute))
+		require.NoError(t, err)
+		assert.Equal(t, now, obsRecovered.UnregisteredNodes["unreg-keep"].UnregisteredSince)
+		assert.Equal(t, []string{"unreg-keep"}, obsRecovered.PerNodeGroupReadiness["ng1"].LongUnregistered)
+	})
+
+	t.Run("interleaved RefreshTargetSizes preserves fresher target sizes while Observe updates readiness", func(t *testing.T) {
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 1)
+		regNode := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(regNode, true, now.Add(-time.Hour))
+		base.AddNode("ng1", regNode)
+
+		enteredObserve := make(chan struct{})
+		releaseObserve := make(chan struct{})
+		var nodeGroupForNodeCount atomic.Int32
+		provider := &hookCloudProvider{
+			CloudProvider: base,
+			onNodeGroupForNode: func(_ *apiv1.Node) {
+				if nodeGroupForNodeCount.Add(1) == 1 {
+					close(enteredObserve)
+					<-releaseObserve
+				}
+			},
+		}
+
+		o := New(provider)
+		var observeObs *Observation
+		var observeErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			observeObs, observeErr = o.Observe(ctx, []*apiv1.Node{regNode}, now)
+		}()
+
+		<-enteredObserve
+		base.GetNodeGroup("ng1").(*testprovider.TestNodeGroup).SetTargetSize(5)
+		refreshObs, err := o.RefreshTargetSizes(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"ng1": 5}, refreshObs.TargetSizes)
+
+		close(releaseObserve)
+		<-done
+		require.NoError(t, observeErr)
+		require.NotNil(t, observeObs)
+		assert.Equal(t, map[string]int{"ng1": 1}, observeObs.TargetSizes)
+		// Latest() keeps fresher target size (5) from RefreshTargetSizes AND fresh readiness from Observe.
+		latest := o.Latest()
+		assert.Equal(t, map[string]int{"ng1": 5}, latest.TargetSizes)
+		assert.Equal(t, []string{"ng1-1"}, latest.TotalReadiness.Ready)
+		assert.Equal(t, now, latest.ObservedAt)
 	})
 }

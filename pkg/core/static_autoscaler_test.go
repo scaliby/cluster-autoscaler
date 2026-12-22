@@ -70,6 +70,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/observers/nodegroupchange"
 	ca_processors "sigs.k8s.io/cluster-autoscaler/pkg/processors"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroupconfig"
+	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroups"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/nodegroups/asyncnodegroups"
 	"sigs.k8s.io/cluster-autoscaler/pkg/processors/scaledowncandidates"
 	scaleupstatus "sigs.k8s.io/cluster-autoscaler/pkg/processors/status"
@@ -4627,4 +4628,127 @@ func TestScaleDownUpdatesUnremovableNodesCount(t *testing.T) {
 			assert.Equal(t, wantCalls, planner.unremovableNodesCalls)
 		})
 	}
+}
+
+type removingNodeGroupManager struct {
+	nodegroups.NodeGroupManager
+	removed  []cloudprovider.NodeGroup
+	onRemove func()
+}
+
+func (m *removingNodeGroupManager) RemoveUnneededNodeGroups(_ context.Context, _ *ca_context.AutoscalingContext) ([]cloudprovider.NodeGroup, error) {
+	if m.onRemove != nil {
+		m.onRemove()
+	}
+	return m.removed, nil
+}
+
+func (m *removingNodeGroupManager) CleanUp() {}
+
+func TestScaleDownRecalculatesAfterRemovingUnneededNodeGroups(t *testing.T) {
+	now := time.Now()
+	n1 := BuildTestNode("n1", 1000, 1000)
+	SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+	for _, tc := range []struct {
+		name            string
+		lastScaleUpTime time.Time
+		allNodes        []*apiv1.Node
+		wantResult      status.ScaleDownResult
+	}{
+		{
+			name:            "no scale down candidates",
+			lastScaleUpTime: now.Add(-time.Hour),
+			allNodes:        []*apiv1.Node{},
+			wantResult:      status.ScaleDownNoCandidates,
+		},
+		{
+			name:            "scale down in cooldown",
+			lastScaleUpTime: now,
+			allNodes:        []*apiv1.Node{n1},
+			wantResult:      status.ScaleDownInCooldown,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			provider := testprovider.NewTestCloudProviderBuilder().Build()
+			provider.AddNodeGroup("ng-keep", 1, 10, 1)
+			provider.AddNode("ng-keep", n1)
+			provider.AddNodeGroup("ng-empty", 0, 10, 0)
+			ngEmpty := provider.GetNodeGroup("ng-empty")
+
+			opts := config.DefaultAutoscalingOptions()
+			opts.ScaleDownEnabled = true
+			opts.ScaleDownDelayAfterAdd = 10 * time.Minute
+			processorCallbacks := newStaticAutoscalerProcessorCallbacks()
+			processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(opts)
+			listerRegistry := kubernetes.NewListerRegistry(nil, nil, nil, nil, nil, nil, nil, nil, nil)
+			autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, listerRegistry, provider, processorCallbacks, nil, templateNodeInfoRegistry)
+			assert.NoError(t, err)
+
+			csr := clusterstate.NewClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), processors.NodeGroupConfigProcessor, templateNodeInfoRegistry)
+			assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+			assert.Len(t, csr.GetStatus(ctx, now).NodeGroups, 2)
+
+			processors.NodeGroupManager = &removingNodeGroupManager{
+				removed: []cloudprovider.NodeGroup{ngEmpty},
+				onRemove: func() {
+					provider.DeleteNodeGroup("ng-empty")
+				},
+			}
+			statusProcessor := &scaleDownStatusProcessorMock{}
+			processors.ScaleDownStatusProcessor = statusProcessor
+			_, sdActuator := newScaleDownPlannerAndActuator(&autoscalingCtx, processors, csr, nil)
+			sdPlanner := &candidateTrackingFakePlanner{}
+
+			autoscaler := &StaticAutoscaler{
+				AutoscalingContext:   &autoscalingCtx,
+				clusterStateRegistry: csr,
+				lastScaleUpTime:      tc.lastScaleUpTime,
+				scaleDownPlanner:     sdPlanner,
+				scaleDownActuator:    sdActuator,
+				processors:           processors,
+				processorCallbacks:   processorCallbacks,
+			}
+
+			state := &loopState{
+				currentTime:              now,
+				allNodes:                 tc.allNodes,
+				readyNodes:               tc.allNodes,
+				scaleDownActuationStatus: deletiontracker.NewNodeDeletionTracker(0),
+			}
+			assert.Nil(t, autoscaler.scaleDown(ctx, state))
+			assert.Equal(t, tc.wantResult, statusProcessor.scaleDownStatus.Result)
+			// Recalculate must have run so GetStatus no longer reports the deleted ng-empty.
+			gotStatus := csr.GetStatus(ctx, now)
+			assert.Len(t, gotStatus.NodeGroups, 1)
+			assert.Equal(t, "ng-keep", gotStatus.NodeGroups[0].Name)
+		})
+	}
+}
+
+func TestAddUpcomingNodesToClusterSnapshotMissingPlaceholderNodeGroup(t *testing.T) {
+	ctx := t.Context()
+	provider := testprovider.NewTestCloudProviderBuilder().Build()
+	// "ng-vanished" is absent from live provider.NodeGroups(ctx), simulating an async placeholder removed mid-loop.
+	tplNode := BuildTestNode("tpl-vanished", 1000, 1000)
+
+	opts := config.DefaultAutoscalingOptions()
+	processorCallbacks := newStaticAutoscalerProcessorCallbacks()
+	processors, templateNodeInfoRegistry := processorstest.NewTestProcessors(opts)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(opts, &fake.Clientset{}, nil, provider, processorCallbacks, nil, templateNodeInfoRegistry)
+	assert.NoError(t, err)
+	assert.NoError(t, autoscalingCtx.ClusterSnapshot.SetClusterState(ctx, nil, nil, nil, nil))
+
+	autoscaler := &StaticAutoscaler{
+		AutoscalingContext: &autoscalingCtx,
+		processors:         processors,
+	}
+
+	templateNodeInfos := map[string]*framework.NodeInfo{
+		"ng-vanished": framework.NewTestNodeInfo(tplNode),
+	}
+	newNodes, err := autoscaler.addUpcomingNodesToClusterSnapshot(ctx, map[string]int{"ng-vanished": 2}, templateNodeInfos, "upcoming-%d")
+	assert.NoError(t, err)
+	assert.Len(t, newNodes, 2)
 }

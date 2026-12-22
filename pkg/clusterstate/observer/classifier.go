@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package clusterstate
+package observer
 
 import (
 	"context"
@@ -112,7 +112,7 @@ func findNotRegisteredNodes(allNodes []*apiv1.Node, cloudProviderNodeInstances m
 type nodeReadinessInput struct {
 	nodes                     []*apiv1.Node
 	unregisteredNodes         map[string]UnregisteredNode
-	deletedNodes              map[string]struct{}
+	deletedNodes              sets.Set[string]
 	defaultMaxNodeStartupTime time.Duration
 	now                       time.Time
 	nodeGroupIDByNodeName     map[string]string
@@ -168,7 +168,7 @@ func classifyNodes(ctx context.Context, input nodeReadinessInput) (map[string]Re
 			}
 		}
 		logger.V(5).Info("Node: using maxNodeStartupTime", "nodeName", node.Name, "maxNodeStartupTime", maxNodeStartupTime)
-		_, isDeleted := input.deletedNodes[node.Name]
+		isDeleted := input.deletedNodes.Has(node.Name)
 		state := classifyRegisteredNode(node, registeredNodeClassificationInput{
 			readiness:          nr,
 			isDeleted:          isDeleted,

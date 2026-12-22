@@ -182,6 +182,9 @@ func (o *ScaleUpOrchestrator) ScaleUp(
 	logger.V(1).Info("Final scale-up plan", "scaleUpInfos", plan.scaleUpInfos)
 	aErr, failedNodeGroups := o.scaleUpExecutor.ExecuteScaleUps(ctx, plan.scaleUpInfos, now, allOrNothing)
 	if aErr != nil {
+		if len(failedNodeGroups) < len(plan.scaleUpInfos) && o.clusterStateRegistry != nil {
+			o.clusterStateRegistry.Recalculate(ctx)
+		}
 		failedGroupsMap := o.buildFailedGroupsMap(failedNodeGroups, plan.scaleUpInfos)
 		markedEquivalenceGroups := markFailedGroupsAsUnschedulable(podEquivalenceGroups, failedGroupsMap, ScaleUpExecutionErrorReason)
 		remaining, notEvaluated := reporting.remainingPods(ctx, markedEquivalenceGroups, plan.nodeGroups, skippedNodeGroups, nodeInfos)

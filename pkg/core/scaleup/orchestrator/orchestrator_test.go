@@ -3401,3 +3401,67 @@ func TestScaleUpErrorsPopulateConsideredNodeGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestScaleUpPartialExecutionFailureRecalculatesCSR(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	n1 := BuildTestNode("ng1-1", 1000, 1000)
+	n2 := BuildTestNode("ng2-1", 1000, 1000)
+	SetNodeReadyState(n1, true, now.Add(-time.Hour))
+	SetNodeReadyState(n2, true, now.Add(-time.Hour))
+	nodes := []*apiv1.Node{n1, n2}
+
+	p1 := BuildTestPod("p1", 800, 100)
+	p2 := BuildTestPod("p2", 800, 100)
+
+	// Balanced scale-up expands both ng1 (+1) and ng2 (+1); ng1 succeeds while ng2 fails.
+	var provider *testprovider.TestCloudProvider
+	provider = testprovider.NewTestCloudProviderBuilder().WithOnScaleUp(func(nodeGroup string, delta int) error {
+		if nodeGroup == "ng2" {
+			// TestNodeGroup increments targetSize before invoking onScaleUp; revert to simulate a failed resize.
+			provider.GetNodeGroup("ng2").(*testprovider.TestNodeGroup).SetTargetSize(1)
+			return fmt.Errorf("quota exceeded for ng2")
+		}
+		return nil
+	}).Build()
+	provider.AddNodeGroup("ng1", 1, 5, 1)
+	provider.AddNodeGroup("ng2", 1, 5, 1)
+	provider.AddNode("ng1", n1)
+	provider.AddNode("ng2", n2)
+
+	options := defaultOptions()
+	options.BalanceSimilarNodeGroups = true
+	options.ParallelScaleUp = true
+
+	listers := kube_util.NewListerRegistry(nil, nil, kube_util.NewTestPodLister(nil), nil, nil, nil, nil, nil, nil)
+	autoscalingProcessors, templateNodeInfoRegistry := processorstest.NewTestProcessors(options)
+	autoscalingCtx, err := NewScaleTestAutoscalingContext(options, &fake.Clientset{}, listers, provider, nil, nil, templateNodeInfoRegistry)
+	assert.NoError(t, err)
+	assert.NoError(t, autoscalingCtx.ClusterSnapshot.SetClusterState(ctx, nodes, []*apiv1.Pod{
+		BuildTestPod("busy1", 900, 100, WithNodeName("ng1-1")),
+		BuildTestPod("busy2", 900, 100, WithNodeName("ng2-1")),
+	}, nil, nil))
+	assert.NoError(t, autoscalingCtx.TemplateNodeInfoRegistry.Recompute(ctx, &autoscalingCtx, nodes, []*appsv1.DaemonSet{}, taints.TaintConfig{}, now))
+	nodeInfos := autoscalingCtx.TemplateNodeInfoRegistry.GetNodeInfos()
+
+	clusterState := clusterstate.NewNotifiedClusterStateRegistry(provider, autoscalingCtx.LogRecorder, NewBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(options.NodeGroupDefaults), autoscalingCtx.TemplateNodeInfoRegistry, clusterstate.WithScaleStateNotifier(autoscalingProcessors.ScaleStateNotifier))
+	assert.NoError(t, clusterState.UpdateNodes(ctx, nodes, now))
+
+	trackerFactory := resourcequotas.NewTrackerFactory(resourcequotas.TrackerOptions{
+		QuotaProvider:            resourcequotas.NewCloudQuotasProvider(provider),
+		CustomResourcesProcessor: autoscalingProcessors.CustomResourcesProcessor,
+	})
+	suOrchestrator := New()
+	suOrchestrator.Initialize(&autoscalingCtx, autoscalingProcessors, clusterState, newEstimatorBuilder(), taints.TaintConfig{}, trackerFactory)
+
+	scaleUpStatus, aErr := suOrchestrator.ScaleUp(ctx, []*apiv1.Pod{p1, p2}, nodes, []*appsv1.DaemonSet{}, nodeInfos, false)
+	assert.Error(t, aErr)
+	assert.Equal(t, status.ScaleUpError, scaleUpStatus.Result)
+	assert.Len(t, scaleUpStatus.FailedResizeNodeGroups, 1)
+	// CSR must have called Recalculate so the succeeded group (ng1 target 1 -> 2) is reflected immediately.
+	_, targetSize := clusterState.GetAutoscaledNodesCount()
+	assert.Equal(t, 3, targetSize)
+	upcoming, _ := clusterState.GetUpcomingNodes(ctx)
+	assert.Equal(t, 1, upcoming["ng1"])
+}

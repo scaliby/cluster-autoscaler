@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	testprovider "sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider/test"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/api"
+	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/observer"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/scaleupfailures"
 	"sigs.k8s.io/cluster-autoscaler/pkg/clusterstate/utils"
 	"sigs.k8s.io/cluster-autoscaler/pkg/config"
@@ -53,14 +55,11 @@ import (
 // GetCloudProviderDeletedNodeNames returns a list of the names of nodes removed
 // from cloud provider but registered in Kubernetes.
 func GetCloudProviderDeletedNodeNames(csr *ClusterStateRegistry) []string {
-	csr.Lock()
-	defer csr.Unlock()
-
-	result := make([]string, 0, len(csr.deletedNodes))
-	for nodeName := range csr.deletedNodes {
-		result = append(result, nodeName)
+	obs := csr.latestObservation()
+	if obs == nil {
+		return []string{}
 	}
-	return result
+	return obs.DeletedNodes.UnsortedList()
 }
 
 type emptyTemplateNodeInfoRegistry struct{}
@@ -261,13 +260,23 @@ func TestRecalculateStateAfterNodeGroupSizeChanged(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
 			provider := testprovider.NewTestCloudProviderBuilder().Build()
-			provider.AddNodeGroup(ngName, 0, 1000, tc.newTarget)
+			provider.AddNodeGroup(ngName, 0, 1000, tc.initialRange.currentTarget)
+			nodes := make([]*apiv1.Node, 0, len(tc.readiness.Ready))
+			for i := range len(tc.readiness.Ready) {
+				n := BuildTestNode(fmt.Sprintf("%s-%d", ngName, i), 1000, 1000)
+				SetNodeReadyState(n, true, now.Add(-time.Hour))
+				provider.AddNode(ngName, n)
+				nodes = append(nodes, n)
+			}
 
 			fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(5), false, "my-cool-configmap")
 			clusterState := NewClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{}), &emptyTemplateNodeInfoRegistry{})
+			assert.NoError(t, clusterState.UpdateNodes(context.Background(), nodes, now))
+
+			provider.GetNodeGroup(ngName).(*testprovider.TestNodeGroup).SetTargetSize(tc.newTarget)
 			clusterState.acceptableRanges = map[string]acceptableRange{ngName: tc.initialRange}
-			clusterState.perNodeGroupReadiness = map[string]Readiness{ngName: tc.readiness}
 			if tc.scaleUpRequest != nil {
 				clusterState.scaleUpRequests = map[string]*ScaleUpRequest{ngName: tc.scaleUpRequest}
 			}
@@ -743,16 +752,17 @@ func TestLongUnregisteredNodeAboveTargetDoesNotKeepScaleUpOpen(t *testing.T) {
 	err := clusterstate.UpdateNodes(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now)
 	assert.NoError(t, err)
 	clusterstate.RegisterScaleUp(context.Background(), ng1, 1, now.Add(time.Minute))
-	clusterstate.updateReadinessStats(context.Background(), now.Add(16*time.Minute))
+	obs, err := clusterstate.observer.Observe(context.Background(), []*apiv1.Node{ng1_1, ng1_2}, now.Add(16*time.Minute))
+	assert.NoError(t, err)
 	assert.Equal(t, []string{"ng1-3"}, clusterstate.GetClusterReadiness().LongUnregistered)
 	assert.True(t, clusterstate.HasNodeGroupStartedScaleUp("ng1"))
 
-	upcoming, ok := clusterstate.getUpcomingNodesInNodeGroup(context.Background(), "ng1")
+	upcoming, ok := clusterstate.getUpcomingNodesInNodeGroupLocked(context.Background(), "ng1", obs)
 	assert.True(t, ok)
 	assert.Equal(t, -1, upcoming)
 	ignoreUnregisteredBefore := clusterstate.scaleUpRequests["ng1"].IgnoreUnregisteredBefore
-	assert.False(t, clusterstate.unregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
-	assert.False(t, clusterstate.areThereUpcomingNodesInNodeGroup(context.Background(), "ng1", ignoreUnregisteredBefore))
+	assert.False(t, obs.UnregisteredNodes["ng1-3"].UnregisteredSince.Before(ignoreUnregisteredBefore))
+	assert.False(t, clusterstate.areThereUpcomingNodesInNodeGroupLocked(context.Background(), "ng1", ignoreUnregisteredBefore, obs))
 	assert.False(t, clusterstate.IsNodeGroupScalingUp(context.Background(), "ng1"))
 }
 
@@ -1632,12 +1642,16 @@ func TestUpdateAcceptableRanges(t *testing.T) {
 
 			clusterState := &ClusterStateRegistry{
 				cloudProvider:              provider,
-				perNodeGroupReadiness:      tc.readiness,
 				scaleUpRequests:            tc.scaleUpRequests,
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 
-			clusterState.updateAcceptableRanges(tc.targetSizes, provider.NodeGroups(context.Background()))
+			obs := &observer.Observation{
+				RunningNodeGroups:     provider.NodeGroups(context.Background()),
+				RunningTargetSizes:    tc.targetSizes,
+				PerNodeGroupReadiness: tc.readiness,
+			}
+			clusterState.updateAcceptableRanges(obs, 0, nil)
 			assert.Equal(t, tc.wantAcceptableRanges, clusterState.acceptableRanges)
 		})
 	}
@@ -1810,12 +1824,15 @@ func TestUpdateIncorrectNodeGroupSizes(t *testing.T) {
 			clusterState := &ClusterStateRegistry{
 				cloudProvider:              provider,
 				acceptableRanges:           tc.acceptableRanges,
-				perNodeGroupReadiness:      tc.readiness,
 				incorrectNodeGroupSizes:    tc.incorrectSizes,
 				asyncNodeGroupStateChecker: asyncnodegroups.NewDefaultAsyncNodeGroupStateChecker(),
 			}
 
-			clusterState.updateIncorrectNodeGroupSizes(context.Background(), timeNow, provider.NodeGroups(context.Background()))
+			obs := &observer.Observation{
+				RunningNodeGroups:     provider.NodeGroups(context.Background()),
+				PerNodeGroupReadiness: tc.readiness,
+			}
+			clusterState.updateIncorrectNodeGroupSizes(context.Background(), timeNow, obs)
 			assert.Equal(t, tc.wantIncorrectSizes, clusterState.incorrectNodeGroupSizes)
 		})
 	}
@@ -2559,7 +2576,7 @@ func TestSuspendedNodes(t *testing.T) {
 	ng1_2 := BuildTestNode("ng1-2", 1000, 1000)
 	// Suspended node
 	ng1_2.Status.Conditions = append(ng1_2.Status.Conditions, apiv1.NodeCondition{
-		Type:   apiv1.NodeConditionType(suspendedNodeCondition),
+		Type:   apiv1.NodeConditionType("Suspended"),
 		Status: apiv1.ConditionTrue,
 	})
 
@@ -2598,72 +2615,6 @@ func TestSuspendedNodes(t *testing.T) {
 	// Check status
 	status := clusterstate.GetStatus(context.Background(), now)
 	assert.Equal(t, 1, status.ClusterWide.Health.NodeCounts.Registered.Suspended)
-}
-
-func TestIsSuspendedNode(t *testing.T) {
-	testCases := []struct {
-		name     string
-		node     *apiv1.Node
-		expected bool
-	}{
-		{
-			name: "Node with Suspended=True condition",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{
-						{
-							Type:   apiv1.NodeConditionType(suspendedNodeCondition),
-							Status: apiv1.ConditionTrue,
-						},
-					},
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "Node with Suspended=False condition",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{
-						{
-							Type:   apiv1.NodeConditionType(suspendedNodeCondition),
-							Status: apiv1.ConditionFalse,
-						},
-					},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "Node with other conditions",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{
-						{
-							Type:   apiv1.NodeReady,
-							Status: apiv1.ConditionTrue,
-						},
-					},
-				},
-			},
-			expected: false,
-		},
-		{
-			name: "Node with no conditions",
-			node: &apiv1.Node{
-				Status: apiv1.NodeStatus{
-					Conditions: []apiv1.NodeCondition{},
-				},
-			},
-			expected: false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.expected, isSuspendedNode(tc.node))
-		})
-	}
 }
 
 func TestExpiredScaleUpRevertsTargetSize(t *testing.T) {
@@ -3067,23 +3018,37 @@ func TestCSRConcurrentReadWriteLocking(t *testing.T) {
 
 type lockProbeCloudProvider struct {
 	cloudprovider.CloudProvider
-	check func(site string)
+	check         func(site string)
+	onHasInstance func()
 }
 
 func (p *lockProbeCloudProvider) NodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
-	p.check("NodeGroups")
+	if p.check != nil {
+		p.check("NodeGroups")
+	}
 	return p.CloudProvider.NodeGroups(ctx)
 }
 
 func (p *lockProbeCloudProvider) NodeGroupForNode(ctx context.Context, node *apiv1.Node) (cloudprovider.NodeGroup, error) {
-	p.check("NodeGroupForNode")
+	if p.check != nil {
+		p.check("NodeGroupForNode")
+	}
 	return p.CloudProvider.NodeGroupForNode(ctx, node)
+}
+
+func (p *lockProbeCloudProvider) HasInstance(ctx context.Context, node *apiv1.Node) (bool, error) {
+	if p.check != nil {
+		p.check("HasInstance")
+	}
+	if p.onHasInstance != nil {
+		p.onHasInstance()
+	}
+	return p.CloudProvider.HasInstance(ctx, node)
 }
 
 type lockProbeNodeGroup struct {
 	cloudprovider.NodeGroup
-	check          func(site string)
-	skipGetOptions bool
+	check func(site string)
 }
 
 func (ng *lockProbeNodeGroup) DecreaseTargetSize(ctx context.Context, delta int) error {
@@ -3092,9 +3057,7 @@ func (ng *lockProbeNodeGroup) DecreaseTargetSize(ctx context.Context, delta int)
 }
 
 func (ng *lockProbeNodeGroup) GetOptions(ctx context.Context, defaults config.NodeGroupAutoscalingOptions) (*config.NodeGroupAutoscalingOptions, error) {
-	if !ng.skipGetOptions {
-		ng.check("GetOptions")
-	}
+	ng.check("GetOptions")
 	return ng.NodeGroup.GetOptions(ctx, defaults)
 }
 
@@ -3111,6 +3074,32 @@ func (ng *lockProbeNodeGroup) MaxSize(ctx context.Context) int {
 func (ng *lockProbeNodeGroup) TargetSize(ctx context.Context) (int, error) {
 	ng.check("TargetSize")
 	return ng.NodeGroup.TargetSize(ctx)
+}
+
+func (ng *lockProbeNodeGroup) Nodes(ctx context.Context) ([]cloudprovider.Instance, error) {
+	ng.check("Nodes")
+	return ng.NodeGroup.Nodes(ctx)
+}
+
+func (ng *lockProbeNodeGroup) Autoprovisioned(ctx context.Context) bool {
+	ng.check("Autoprovisioned")
+	return ng.NodeGroup.Autoprovisioned(ctx)
+}
+
+type lockProbeAsyncChecker struct {
+	inner        asyncnodegroups.AsyncNodeGroupStateChecker
+	onIsUpcoming func()
+}
+
+func (c *lockProbeAsyncChecker) IsUpcoming(ng cloudprovider.NodeGroup) bool {
+	if c.onIsUpcoming != nil {
+		c.onIsUpcoming()
+	}
+	return c.inner.IsUpcoming(ng)
+}
+
+func (c *lockProbeAsyncChecker) CleanUp() {
+	c.inner.CleanUp()
 }
 
 type lockProbeBackoff struct {
@@ -3136,7 +3125,7 @@ func (b *lockProbeBackoff) BackoffStatus(ng cloudprovider.NodeGroup, info *frame
 	return b.inner.BackoffStatus(ng, info, now)
 }
 
-func TestCSRLockFreedomForNonReadinessRPCs(t *testing.T) {
+func TestCSRCompleteLockFreedomAcrossAllRPCs(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now()
 	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
@@ -3144,11 +3133,7 @@ func TestCSRLockFreedomForNonReadinessRPCs(t *testing.T) {
 
 	var csr *ClusterStateRegistry
 	calls := map[string]int{}
-	skipNodeGroupForNode := true
 	checkUnlocked := func(site string) {
-		if site == "NodeGroupForNode" && skipNodeGroupForNode {
-			return
-		}
 		calls[site]++
 		if csr != nil && assert.True(t, csr.TryLock(), "csr.Mutex must not be held during %s", site) {
 			csr.Unlock()
@@ -3170,16 +3155,18 @@ func TestCSRLockFreedomForNonReadinessRPCs(t *testing.T) {
 
 	probeProvider := &lockProbeCloudProvider{CloudProvider: baseProvider, check: checkUnlocked}
 	probeBackoff := &lockProbeBackoff{inner: newBackoff(), check: checkUnlocked}
-	asyncChecker := &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: map[string]bool{"ng-upcoming": true}}
+	asyncChecker := &lockProbeAsyncChecker{
+		inner:        &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: map[string]bool{"ng-upcoming": true}},
+		onIsUpcoming: func() { checkUnlocked("IsUpcoming") },
+	}
 
 	fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
 	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1Node)})
 	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 2 * time.Minute})
 	csr = NewNotifiedClusterStateRegistry(probeProvider, fakeLogRecorder, probeBackoff, cfgProc, registry, WithAsyncNodeGroupStateChecker(asyncChecker))
 
+	// Every external call across all CSR operations must run without holding csr.Mutex.
 	csr.RegisterScaleUp(ctx, ng1, 1, now.Add(-5*time.Minute))
-	ng1.skipGetOptions = true // updateReadinessStats still calls GetOptions under lock until readiness extraction.
-
 	csr.Recalculate(ctx)
 
 	upcoming, _ := csr.GetUpcomingNodes(ctx)
@@ -3187,14 +3174,10 @@ func TestCSRLockFreedomForNonReadinessRPCs(t *testing.T) {
 	assert.Equal(t, 2, upcoming["ng1"])
 
 	assert.NotNil(t, csr.GetStatus(ctx, now))
-
-	skipNodeGroupForNode = false
 	csr.UpdateScaleDownCandidates(ctx, []*scaledown.UnneededNode{{Node: ng1Node}}, now)
-	skipNodeGroupForNode = true
-
 	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, now))
 
-	for _, site := range []string{"GetOptions", "NodeGroups", "TargetSize", "MinSize", "MaxSize", "BackoffStatus", "NodeGroupForNode", "RemoveStaleBackoffData", "DecreaseTargetSize"} {
+	for _, site := range []string{"GetOptions", "NodeGroups", "TargetSize", "MinSize", "MaxSize", "BackoffStatus", "NodeGroupForNode", "HasInstance", "Nodes", "Autoprovisioned", "IsUpcoming", "RemoveStaleBackoffData", "DecreaseTargetSize"} {
 		assert.GreaterOrEqual(t, calls[site], 1, "expected %s to be exercised", site)
 	}
 }
@@ -3243,10 +3226,10 @@ func TestScopedInstanceFetchPreventsUpcomingAndMidUpdateErrorSwallowing(t *testi
 	csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, registry, WithAsyncNodeGroupStateChecker(asyncChecker))
 
 	// Pass 1: ng-new is upcoming, so scoped instance fetch excludes its failing instance
-	// from both GetCreatedNodesWithErrors (Path A) and previousCloudProviderNodeInstances (Path B).
+	// from both GetCreatedNodesWithErrors (Path A) and PreviousInstances (Path B).
 	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now))
 	assert.NotContains(t, csr.GetCreatedNodesWithErrors(), "ng-new")
-	assert.NotContains(t, csr.cloudProviderNodeInstances, "ng-new")
+	assert.NotContains(t, csr.latestObservation().Instances, "ng-new")
 
 	// Pass 2: ng-new becomes running with an active scale-up request; failingInst is unseen and triggers backoff.
 	asyncChecker.IsUpcomingNodeGroup["ng-new"] = false
@@ -3300,13 +3283,15 @@ func TestPreviousInstancesPrunesDeletedNodeGroupsOnRotation(t *testing.T) {
 	// Pass 1: observe ng-tmp with failingInst.
 	csr.RegisterScaleUp(ctx, ngTmp, 1, now)
 	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now.Add(time.Second)))
-	assert.Contains(t, csr.cloudProviderNodeInstances, "ng-tmp")
+	assert.Contains(t, csr.latestObservation().Instances, "ng-tmp")
 
-	// Pass 2: delete ng-tmp; previousCloudProviderNodeInstances must prune it.
+	// Pass 2: delete ng-tmp; PreviousInstances must prune it on the subsequent observation.
 	provider.DeleteNodeGroup("ng-tmp")
 	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now.Add(2*time.Second)))
-	assert.NotContains(t, csr.cloudProviderNodeInstances, "ng-tmp")
-	assert.NotContains(t, csr.previousCloudProviderNodeInstances, "ng-tmp")
+	assert.NotContains(t, csr.latestObservation().Instances, "ng-tmp")
+	// Pass 2 still carries Pass 1 in PreviousInstances, while observer's internal lastInstances pruned ng-tmp.
+	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, now.Add(3*time.Second)))
+	assert.NotContains(t, csr.latestObservation().PreviousInstances, "ng-tmp")
 
 	// Pass 3: recreate ng-tmp with the same instance ID after backoff expires; error must be treated as unseen again.
 	provider.InsertNodeGroup(ngTmp)
@@ -3314,4 +3299,437 @@ func TestPreviousInstancesPrunesDeletedNodeGroupsOnRotation(t *testing.T) {
 	csr.RegisterScaleUp(ctx, ngTmp, 1, later)
 	assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{healthyNode}, later.Add(time.Second)))
 	assert.True(t, csr.BackoffStatusForNodeGroup(ctx, ngTmp, later.Add(2*time.Second)).IsBackedOff)
+}
+
+type providerMutexDeadlockOracleCP struct {
+	cloudprovider.CloudProvider
+	cpMu *sync.Mutex
+	csr  *ClusterStateRegistry
+	ng   cloudprovider.NodeGroup
+}
+
+func (p *providerMutexDeadlockOracleCP) NodeGroups(ctx context.Context) []cloudprovider.NodeGroup {
+	p.cpMu.Lock()
+	defer p.cpMu.Unlock()
+	return []cloudprovider.NodeGroup{p.ng}
+}
+
+func (p *providerMutexDeadlockOracleCP) NodeGroupForNode(ctx context.Context, node *apiv1.Node) (cloudprovider.NodeGroup, error) {
+	p.cpMu.Lock()
+	defer p.cpMu.Unlock()
+	// Mimics downstream providers that query csr.NodeGroupScaleUpTime while holding the provider cache mutex.
+	if p.csr != nil && p.ng != nil {
+		_, _ = p.csr.NodeGroupScaleUpTime(p.ng)
+	}
+	return p.ng, nil
+}
+
+func (p *providerMutexDeadlockOracleCP) HasInstance(ctx context.Context, node *apiv1.Node) (bool, error) {
+	p.cpMu.Lock()
+	defer p.cpMu.Unlock()
+	return true, nil
+}
+
+type providerMutexDeadlockOracleNG struct {
+	cloudprovider.NodeGroup
+	cpMu *sync.Mutex
+	csr  *ClusterStateRegistry
+}
+
+func (ng *providerMutexDeadlockOracleNG) Nodes(ctx context.Context) ([]cloudprovider.Instance, error) {
+	ng.cpMu.Lock()
+	defer ng.cpMu.Unlock()
+	if ng.csr != nil {
+		_, _ = ng.csr.NodeGroupScaleUpTime(ng)
+	}
+	return ng.NodeGroup.Nodes(ctx)
+}
+
+func (ng *providerMutexDeadlockOracleNG) TargetSize(ctx context.Context) (int, error) {
+	ng.cpMu.Lock()
+	defer ng.cpMu.Unlock()
+	return ng.NodeGroup.TargetSize(ctx)
+}
+
+func (ng *providerMutexDeadlockOracleNG) MinSize(ctx context.Context) int {
+	ng.cpMu.Lock()
+	defer ng.cpMu.Unlock()
+	return ng.NodeGroup.MinSize(ctx)
+}
+
+func (ng *providerMutexDeadlockOracleNG) MaxSize(ctx context.Context) int {
+	ng.cpMu.Lock()
+	defer ng.cpMu.Unlock()
+	return ng.NodeGroup.MaxSize(ctx)
+}
+
+func (ng *providerMutexDeadlockOracleNG) Autoprovisioned(ctx context.Context) bool {
+	ng.cpMu.Lock()
+	defer ng.cpMu.Unlock()
+	return ng.NodeGroup.Autoprovisioned(ctx)
+}
+
+func (ng *providerMutexDeadlockOracleNG) GetOptions(ctx context.Context, defaults config.NodeGroupAutoscalingOptions) (*config.NodeGroupAutoscalingOptions, error) {
+	ng.cpMu.Lock()
+	defer ng.cpMu.Unlock()
+	return ng.NodeGroup.GetOptions(ctx, defaults)
+}
+
+func TestNodeGroupScaleUpTimeNoDeadlockUnderProviderMutex(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+	ng1Node := BuildTestNode("ng1-1", 1000, 1000)
+	SetNodeReadyState(ng1Node, true, now.Add(-time.Hour))
+
+	base := testprovider.NewTestCloudProviderBuilder().Build()
+	base.AddNodeGroup("ng1", 0, 10, 2)
+	base.AddNode("ng1", ng1Node)
+
+	var cpMu sync.Mutex
+	wrappedNG := &providerMutexDeadlockOracleNG{NodeGroup: base.GetNodeGroup("ng1"), cpMu: &cpMu}
+	wrappedCP := &providerMutexDeadlockOracleCP{CloudProvider: base, cpMu: &cpMu, ng: wrappedNG}
+
+	fakeClient := &fake.Clientset{}
+	fakeLogRecorder, _ := utils.NewStatusMapRecorder(fakeClient, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+	registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{"ng1": framework.NewTestNodeInfo(ng1Node)})
+	cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+	csr := NewNotifiedClusterStateRegistry(wrappedCP, fakeLogRecorder, newBackoff(), cfgProc, registry)
+	wrappedNG.csr = csr
+	wrappedCP.csr = csr
+
+	csr.RegisterScaleUp(ctx, wrappedNG, 1, now)
+	scaleUpTime, err := csr.NodeGroupScaleUpTime(wrappedNG)
+	assert.NoError(t, err)
+	assert.Equal(t, now, scaleUpTime)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		const iterations = 40
+		wg.Add(4)
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				ts := now.Add(time.Duration(i) * time.Millisecond)
+				_ = csr.UpdateNodes(ctx, []*apiv1.Node{ng1Node}, ts)
+				csr.Recalculate(ctx)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				ts := now.Add(time.Duration(i) * time.Millisecond)
+				csr.RegisterScaleUp(ctx, wrappedNG, 1, ts)
+				csr.UpdateScaleDownCandidates(ctx, []*scaledown.UnneededNode{{Node: ng1Node}}, ts)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := range iterations {
+				ts := now.Add(time.Duration(i) * time.Millisecond)
+				_ = csr.GetStatus(ctx, ts)
+				_, _ = csr.GetUpcomingNodes(ctx)
+				_, _ = csr.NodeGroupScaleUpTime(wrappedNG)
+				_ = csr.IsNodeGroupHealthy(ctx, "ng1")
+				_ = csr.IsNodeGroupScalingUp(ctx, "ng1")
+				_, _ = csr.GetAutoscaledNodesCount()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				csr.RefreshCloudProviderNodeInstancesCache()
+			}
+		}()
+		wg.Wait()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock detected between csr.Mutex and provider mutex calling NodeGroupScaleUpTime")
+	}
+}
+
+func TestConcurrentRegisterScaleUpDuringUpdateNodes(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	t.Run("brand-new node group registered mid-UpdateNodes is preserved and refreshed on pass 2", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 1)
+		base.AddNode("ng1", n1)
+
+		var csr *ClusterStateRegistry
+		var injected atomic.Bool
+		provider := &lockProbeCloudProvider{
+			CloudProvider: base,
+			onHasInstance: func() {
+				// Fires after Observe already called NodeGroups(ctx) (so ng-new is absent from obs).
+				if injected.CompareAndSwap(false, true) {
+					base.AddNodeGroup("ng-new", 0, 10, 2)
+					csr.RegisterScaleUp(ctx, base.GetNodeGroup("ng-new"), 2, now)
+				}
+			},
+		}
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr = NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{})
+
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+		assert.True(t, csr.HasNodeGroupStartedScaleUp("ng-new"))
+		assert.True(t, csr.IsNodeGroupScalingUp(ctx, "ng-new"))
+
+		// Pass 2 observes ng-new with target size 2.
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now.Add(time.Second)))
+		assert.True(t, csr.IsNodeGroupRegistered("ng-new"))
+		assert.True(t, csr.IsNodeGroupScalingUp(ctx, "ng-new"))
+		upcoming, _ := csr.GetUpcomingNodes(ctx)
+		assert.Equal(t, 2, upcoming["ng-new"])
+	})
+
+	t.Run("already-running node group re-scaled mid-UpdateNodes stays scaling up via unobservedScaleUps", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		n2 := BuildTestNode("ng1-2", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+		SetNodeReadyState(n2, true, now.Add(-time.Hour))
+
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 2)
+		base.AddNode("ng1", n1)
+		base.AddNode("ng1", n2)
+
+		var csr *ClusterStateRegistry
+		var rescaled atomic.Bool
+		provider := &lockProbeCloudProvider{
+			CloudProvider: base,
+			onHasInstance: func() {
+				// Fires after Observe read TargetSize == 2; concurrent scale-up grows ng1 to 4.
+				if rescaled.CompareAndSwap(false, true) {
+					base.GetNodeGroup("ng1").(*testprovider.TestNodeGroup).SetTargetSize(4)
+					csr.RegisterScaleUp(ctx, base.GetNodeGroup("ng1"), 2, now)
+				}
+			},
+		}
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr = NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{})
+
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1, n2}, now))
+		assert.True(t, csr.HasNodeGroupStartedScaleUp("ng1"))
+		assert.True(t, csr.IsNodeGroupScalingUp(ctx, "ng1"))
+
+		// Pass 2 observes target=4 and clears unobservedScaleUps while keeping 2 upcoming nodes.
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1, n2}, now.Add(time.Second)))
+		assert.False(t, csr.unobservedScaleUps.Has("ng1"))
+		assert.True(t, csr.IsNodeGroupScalingUp(ctx, "ng1"))
+		upcoming, _ := csr.GetUpcomingNodes(ctx)
+		assert.Equal(t, 2, upcoming["ng1"])
+	})
+
+	t.Run("negative delta does not bump obsSeq", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		provider := testprovider.NewTestCloudProviderBuilder().Build()
+		provider.AddNodeGroup("ng1", 0, 10, 1)
+		provider.AddNode("ng1", n1)
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{})
+
+		ng1 := provider.GetNodeGroup("ng1")
+		csr.RegisterScaleUp(ctx, ng1, 2, now)
+		origSeq := csr.scaleUpRequests["ng1"].obsSeq
+		csr.obsSeq = 5
+		csr.RegisterScaleUp(ctx, ng1, -1, now.Add(time.Second))
+		assert.Equal(t, origSeq, csr.scaleUpRequests["ng1"].obsSeq)
+		assert.Equal(t, 1, csr.scaleUpRequests["ng1"].Increase)
+	})
+}
+
+func TestMidObserveUpcomingFlipAndAsyncPlaceholderPreservation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	t.Run("mid-Observe upcoming to running flip preserves request and keeps autoscaled count running-only", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 1)
+		base.AddNode("ng1", n1)
+		base.AddUpcomingNodeGroup("ng-async", 0, 10, 2)
+
+		upcomingMap := map[string]bool{"ng-async": true}
+		asyncChecker := &lockProbeAsyncChecker{
+			inner: &asyncnodegroups.MockAsyncNodeGroupStateChecker{IsUpcomingNodeGroup: upcomingMap},
+		}
+
+		var flipped atomic.Bool
+		provider := &lockProbeCloudProvider{
+			CloudProvider: base,
+			onHasInstance: func() {
+				// Flip ng-async from upcoming to running AFTER Observe's NodeGroups(ctx) snapshot.
+				if flipped.CompareAndSwap(false, true) {
+					upcomingMap["ng-async"] = false
+				}
+			},
+		}
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{}, WithAsyncNodeGroupStateChecker(asyncChecker))
+
+		csr.RegisterScaleUp(ctx, base.GetNodeGroup("ng-async"), 2, now)
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+
+		assert.True(t, csr.HasNodeGroupStartedScaleUp("ng-async"))
+		assert.True(t, csr.IsNodeGroupScalingUp(ctx, "ng-async"))
+		upcoming, _ := csr.GetUpcomingNodes(ctx)
+		assert.Equal(t, 2, upcoming["ng-async"])
+		// GetAutoscaledNodesCount must sum running node groups only (exclude upcoming ng-async).
+		currentSize, targetSize := csr.GetAutoscaledNodesCount()
+		assert.Equal(t, 1, currentSize)
+		assert.Equal(t, 1, targetSize)
+	})
+
+	t.Run("real async node group hidden behind placeholder in NodeGroups is preserved via upcomingBeforeObs", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		provider := testprovider.NewTestCloudProviderBuilder().Build()
+		provider.AddNodeGroup("ng1", 0, 10, 1)
+		provider.AddNode("ng1", n1)
+		// CloudProvider.NodeGroups() exposes placeholder "pool-async-0", while scaleUpRequest targets "mig-real".
+		provider.AddUpcomingNodeGroup("pool-async-0", 0, 10, 2)
+		migReal := provider.BuildNodeGroup("mig-real", 0, 10, 2, false, false, "", nil)
+
+		var csr *ClusterStateRegistry
+		asyncChecker := &lockProbeAsyncChecker{
+			inner: &asyncnodegroups.MockAsyncNodeGroupStateChecker{
+				IsUpcomingNodeGroup: map[string]bool{"pool-async-0": true, "mig-real": true},
+			},
+			onIsUpcoming: func() {
+				if csr != nil && assert.True(t, csr.TryLock(), "IsUpcoming must never be called under csr.Lock()") {
+					csr.Unlock()
+				}
+			},
+		}
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr = NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{}, WithAsyncNodeGroupStateChecker(asyncChecker))
+
+		csr.RegisterScaleUp(ctx, migReal, 2, now)
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+		assert.True(t, csr.HasNodeGroupStartedScaleUp("mig-real"))
+		assert.True(t, csr.IsNodeGroupScalingUp(ctx, "mig-real"))
+	})
+}
+
+func TestDeletedNodeGroupCleanupAndInterleavedUpdateRecalculate(t *testing.T) {
+	ctx := t.Context()
+	now := time.Now()
+
+	t.Run("deleted node group drops scale-up request immediately without bogus acceptableRange", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		provider := testprovider.NewTestCloudProviderBuilder().Build()
+		provider.AddNodeGroup("ng1", 0, 10, 1)
+		provider.AddNode("ng1", n1)
+		provider.AddNodeGroup("ng-del", 0, 10, 2)
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, &emptyTemplateNodeInfoRegistry{})
+
+		csr.RegisterScaleUp(ctx, provider.GetNodeGroup("ng-del"), 2, now)
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now))
+		assert.True(t, csr.HasNodeGroupStartedScaleUp("ng-del"))
+
+		provider.DeleteNodeGroup("ng-del")
+		assert.NoError(t, csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now.Add(time.Second)))
+		assert.False(t, csr.HasNodeGroupStartedScaleUp("ng-del"))
+		assert.False(t, csr.IsNodeGroupRegistered("ng-del"))
+		assert.False(t, csr.unknownTargetSizes["ng-del"])
+	})
+
+	t.Run("UpdateNodes finishing after newer Recalculate still triggers stockout backoff", func(t *testing.T) {
+		n1 := BuildTestNode("ng1-1", 1000, 1000)
+		SetNodeReadyState(n1, true, now.Add(-time.Hour))
+
+		failingInst := cloudprovider.Instance{
+			Id: "ng-fail-1",
+			Status: &cloudprovider.InstanceStatus{
+				State: cloudprovider.InstanceCreating,
+				ErrorInfo: &cloudprovider.InstanceErrorInfo{
+					ErrorClass:   cloudprovider.OutOfResourcesErrorClass,
+					ErrorCode:    "RESOURCE_POOL_EXHAUSTED",
+					ErrorMessage: "stockout",
+				},
+			},
+		}
+		ngFail := &mockprovider.NodeGroup{}
+		ngFail.On("Id").Return("ng-fail")
+		ngFail.On("TargetSize").Return(1, nil)
+		ngFail.On("Nodes").Return([]cloudprovider.Instance{failingInst}, nil)
+		ngFail.On("Autoprovisioned").Return(false)
+		ngFail.On("GetOptions", mock.Anything).Return(&config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute}, nil)
+
+		base := testprovider.NewTestCloudProviderBuilder().Build()
+		base.AddNodeGroup("ng1", 0, 10, 1)
+		base.AddNode("ng1", n1)
+		base.InsertNodeGroup(ngFail)
+
+		enteredUpdate := make(chan struct{})
+		releaseUpdate := make(chan struct{})
+		var hasInstanceCalls atomic.Int32
+		provider := &lockProbeCloudProvider{
+			CloudProvider: base,
+			onHasInstance: func() {
+				if hasInstanceCalls.Add(1) == 1 {
+					close(enteredUpdate)
+					<-releaseUpdate
+				}
+			},
+		}
+
+		fakeLogRecorder, _ := utils.NewStatusMapRecorder(&fake.Clientset{}, "kube-system", kube_record.NewFakeRecorder(10), false, "my-cool-configmap")
+		registry := newMockTemplateNodeInfoRegistry(map[string]*framework.NodeInfo{
+			"ng1":     framework.NewTestNodeInfo(n1),
+			"ng-fail": framework.NewTestNodeInfo(BuildTestNode("ng-fail-tpl", 1000, 1000)),
+		})
+		cfgProc := nodegroupconfig.NewDefaultNodeGroupConfigProcessor(config.NodeGroupAutoscalingOptions{MaxNodeProvisionTime: 15 * time.Minute})
+		csr := NewNotifiedClusterStateRegistry(provider, fakeLogRecorder, newBackoff(), cfgProc, registry)
+
+		csr.RegisterScaleUp(ctx, ngFail, 1, now)
+		updateDone := make(chan error, 1)
+		go func() {
+			updateDone <- csr.UpdateNodes(ctx, []*apiv1.Node{n1}, now.Add(time.Second))
+		}()
+
+		<-enteredUpdate
+		// Interleaved Recalculate runs RefreshTargetSizes while UpdateNodes is inside Observe.
+		base.GetNodeGroup("ng1").(*testprovider.TestNodeGroup).SetTargetSize(3)
+		csr.Recalculate(ctx)
+
+		close(releaseUpdate)
+		assert.NoError(t, <-updateDone)
+
+		// UpdateNodes must still process obs.Instances and back off ng-fail, while Latest() retains ng1=3.
+		backoffStatus := csr.BackoffStatusForNodeGroup(ctx, ngFail, now.Add(2*time.Second))
+		assert.True(t, backoffStatus.IsBackedOff)
+		assert.Equal(t, "RESOURCE_POOL_EXHAUSTED", backoffStatus.ErrorInfo.ErrorCode)
+		assert.Equal(t, 3, csr.latestObservation().TargetSizes["ng1"])
+		assert.Contains(t, csr.latestObservation().Instances, "ng-fail")
+	})
 }

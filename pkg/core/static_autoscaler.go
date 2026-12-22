@@ -986,6 +986,7 @@ func (a *StaticAutoscaler) scaleDown(ctx context.Context, state *loopState) caer
 		scaleDownStatus.RemovedNodeGroups = removedNodeGroups
 	}
 
+	recalculate := len(removedNodeGroups) > 0
 	if scaleDownInCooldown {
 		scaleDownStatus.Result = scaledownstatus.ScaleDownInCooldown
 		a.updateSoftDeletionTaints(ctx, state.allNodes)
@@ -1012,7 +1013,11 @@ func (a *StaticAutoscaler) scaleDown(ctx context.Context, state *loopState) caer
 
 		if scaleDownStatus.Result == scaledownstatus.ScaleDownNodeDeleteStarted {
 			a.lastScaleDownDeleteTime = state.currentTime
+			recalculate = true
+		}
+		if recalculate {
 			a.clusterStateRegistry.Recalculate(ctx)
+			recalculate = false
 		}
 		a.updateSoftDeletionTaints(ctx, state.allNodes)
 		if typedErr != nil {
@@ -1020,6 +1025,9 @@ func (a *StaticAutoscaler) scaleDown(ctx context.Context, state *loopState) caer
 			a.lastScaleDownFailTime = state.currentTime
 			return typedErr
 		}
+	}
+	if recalculate {
+		a.clusterStateRegistry.Recalculate(ctx)
 	}
 	return nil
 }
@@ -1043,19 +1051,19 @@ func (a *StaticAutoscaler) addUpcomingNodesToClusterSnapshot(
 	var newNodes []*apiv1.Node
 
 	for nodeGroupName, upcomingNodeInfos := range upcomingNodeInfosPerNg {
-		nodeGroup := nodeGroups[nodeGroupName]
-		if nodeGroup == nil {
-			return nil, fmt.Errorf("failed to find node group: %s", nodeGroupName)
-		}
 		for i, upcomingNodeInfo := range upcomingNodeInfos {
 			if err := a.ClusterSnapshot.AddNodeInfo(upcomingNodeInfo); err != nil {
 				return nil, fmt.Errorf("failed to add upcoming %d/%d node %q from node group %q to cluster snapshot: %w", i+1, len(upcomingNodeInfos), upcomingNodeInfo.Node().Name, nodeGroupName, err)
 			}
 			newNodes = append(newNodes, upcomingNodeInfo.Node())
 		}
-		if a.processors.AsyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
-			upcomingNodesFromUpcomingNodeGroups += len(upcomingNodeInfos)
-			upcomingNodeGroups[nodeGroup.Id()] += len(upcomingNodeInfos)
+		if nodeGroup := nodeGroups[nodeGroupName]; nodeGroup != nil {
+			if a.processors.AsyncNodeGroupStateChecker.IsUpcoming(nodeGroup) {
+				upcomingNodesFromUpcomingNodeGroups += len(upcomingNodeInfos)
+				upcomingNodeGroups[nodeGroup.Id()] += len(upcomingNodeInfos)
+			}
+		} else {
+			logger.V(1).Info("Upcoming node group no longer present in cloud provider node groups", "nodeGroup", nodeGroupName, "upcomingNodes", len(upcomingNodeInfos))
 		}
 	}
 	if len(upcomingNodeGroups) > 0 {

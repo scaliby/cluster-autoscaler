@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package clusterstate
+package observer
 
 import (
 	"testing"
@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apiv1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"sigs.k8s.io/cluster-autoscaler/pkg/cloudprovider"
 	kube_util "sigs.k8s.io/cluster-autoscaler/pkg/utils/kubernetes"
@@ -183,6 +184,21 @@ func TestClassifyRegisteredNode(t *testing.T) {
 
 func TestIsSuspendedNodeEdgeCases(t *testing.T) {
 	assert.False(t, isSuspendedNode(nil))
+	assert.False(t, isSuspendedNode(&apiv1.Node{}))
+	assert.False(t, isSuspendedNode(&apiv1.Node{
+		Status: apiv1.NodeStatus{
+			Conditions: []apiv1.NodeCondition{
+				{Type: apiv1.NodeReady, Status: apiv1.ConditionTrue},
+			},
+		},
+	}))
+	assert.False(t, isSuspendedNode(&apiv1.Node{
+		Status: apiv1.NodeStatus{
+			Conditions: []apiv1.NodeCondition{
+				{Type: suspendedNodeCondition, Status: apiv1.ConditionFalse},
+			},
+		},
+	}))
 	assert.False(t, isSuspendedNode(&apiv1.Node{
 		Status: apiv1.NodeStatus{
 			Conditions: []apiv1.NodeCondition{
@@ -271,7 +287,7 @@ func TestClassifyNodes(t *testing.T) {
 			"unreg-long":    {Node: unregLong, UnregisteredSince: now.Add(-10*time.Minute - time.Nanosecond)},
 			"unreg-skipped": {Node: unregSkipped, UnregisteredSince: now.Add(-time.Hour)},
 		},
-		deletedNodes:              map[string]struct{}{"del-1": {}},
+		deletedNodes:              sets.New("del-1"),
 		defaultMaxNodeStartupTime: 0, // <= 0 falls back to MaxNodeStartupTime (15m)
 		now:                       now,
 		nodeGroupIDByNodeName: map[string]string{
